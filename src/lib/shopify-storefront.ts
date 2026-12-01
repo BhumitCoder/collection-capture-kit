@@ -39,6 +39,7 @@ export const SHOPIFY_PAGE_SIZE = 24;
 const SHOPIFY_COLLECTIONS_PAGE_SIZE = 250;
 const MAX_COLLECTIONS_PAGES = 20;
 const ASSET_DOWNLOAD_CONCURRENCY = 4;
+const PRODUCT_DETAIL_CONCURRENCY = 4;
 
 export type ShopifyCollection = {
   id: number;
@@ -97,6 +98,12 @@ export type ExportProgress = {
   asset: number;
   assetCount: number;
   label: string;
+  phase?: "products" | "details" | "media" | "archive";
+  filesDownloaded?: number;
+  filesTotal?: number;
+  filesSkipped?: number;
+  bytesDownloaded?: number;
+  archivePercent?: number;
 };
 
 export type ArchiveFilenameMode = "original" | "neutral" | "seo";
@@ -155,6 +162,7 @@ export type ExportResult = {
   files: number;
   skipped: number;
   products: number;
+  failures?: string[];
   cleanedImages?: number;
   seoKitIncluded?: boolean;
   adKitIncluded?: boolean;
@@ -480,16 +488,52 @@ export function getProductAssets(
   return [...imageAssets, ...videoAssets];
 }
 
+async function readMediaResponse(
+  response: Response,
+  onBytesReceived?: (bytes: number) => void,
+): Promise<Uint8Array> {
+  if (!response.body) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    onBytesReceived?.(bytes.byteLength);
+    return bytes;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      chunks.push(value);
+      totalBytes += value.byteLength;
+      onBytesReceived?.(value.byteLength);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const bytes = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
 async function fetchMediaBytes(
   url: string,
   signal?: AbortSignal,
+  onBytesReceived?: (bytes: number) => void,
 ): Promise<{ bytes: Uint8Array; contentType: string }> {
   throwIfAborted(signal);
   try {
     const direct = await fetch(url, signal ? { signal } : undefined);
     if (direct.ok) {
       return {
-        bytes: new Uint8Array(await direct.arrayBuffer()),
+        bytes: await readMediaResponse(direct, onBytesReceived),
         contentType: direct.headers.get("content-type") ?? "",
       };
     }
@@ -506,10 +550,17 @@ async function fetchMediaBytes(
     signal ? { signal } : undefined,
   );
   if (!proxied.ok) {
-    throw new Error(`File returned ${proxied.status}`);
+    let message = `File returned ${proxied.status}`;
+    try {
+      const payload = (await proxied.json()) as { error?: unknown };
+      if (typeof payload.error === "string" && payload.error.trim()) message = payload.error;
+    } catch {
+      // Keep the HTTP status when the proxy response is not JSON.
+    }
+    throw new Error(message);
   }
   return {
-    bytes: new Uint8Array(await proxied.arrayBuffer()),
+    bytes: await readMediaResponse(proxied, onBytesReceived),
     contentType: proxied.headers.get("content-type") ?? "",
   };
 }
@@ -532,9 +583,14 @@ async function addRemoteFile(
     neutralizeDate: boolean;
     returnBytes?: boolean;
     signal?: AbortSignal | undefined;
+    onBytesReceived?: ((bytes: number) => void) | undefined;
   },
 ): Promise<{ path: string; cleaned: boolean; bytes?: Uint8Array; contentType?: string }> {
-  const { bytes, contentType } = await fetchMediaBytes(url, options.signal);
+  const { bytes, contentType } = await fetchMediaBytes(
+    url,
+    options.signal,
+    options.onBytesReceived,
+  );
   throwIfAborted(options.signal);
 
   let finalBytes: Uint8Array = bytes;
@@ -637,8 +693,27 @@ export async function createProductsArchive(
   let skippedFiles = 0;
   let cleanedImages = 0;
   let adCreativesCreated = 0;
+  let bytesDownloaded = 0;
+  let lastByteProgressAt = 0;
+  const failures: string[] = [];
+  const recordFailure = (message: string) => {
+    if (failures.length < 10) failures.push(message);
+  };
   const seoRecords: ProductSeoRecord[] = [];
   const adKitRecords: ProductAdKitRecord[] = [];
+
+  onProgress({
+    product: 0,
+    productCount: uniqueProducts.length,
+    asset: 0,
+    assetCount: 0,
+    label: "Product details ready",
+    phase: "media",
+    filesDownloaded: 0,
+    filesTotal,
+    filesSkipped: 0,
+    bytesDownloaded: 0,
+  });
 
   const uniqueProducts: ShopifyProductSummary[] = [];
   const seenHandles = new Set<string>();
@@ -647,6 +722,50 @@ export async function createProductsArchive(
       seenHandles.add(product.handle);
       uniqueProducts.push(product);
     }
+  }
+
+
+  const productDetails: Array<ShopifyProductDetail | undefined> = new Array(
+    uniqueProducts.length,
+  );
+  const productDetailErrors: Array<string | undefined> = new Array(uniqueProducts.length);
+  let checkedProducts = 0;
+  await runWithConcurrency(
+    uniqueProducts,
+    PRODUCT_DETAIL_CONCURRENCY,
+    async (summary, productIndex) => {
+      try {
+        productDetails[productIndex] = await fetchProductDetail(origin, summary.handle, signal);
+      } catch (cause) {
+        if (signal?.aborted || (cause instanceof Error && cause.name === "AbortError")) {
+          throw createAbortError();
+        }
+        productDetailErrors[productIndex] =
+          cause instanceof Error && cause.message.trim()
+            ? cause.message
+            : "Could not read product details.";
+      } finally {
+        checkedProducts += 1;
+        onProgress({
+          product: checkedProducts,
+          productCount: uniqueProducts.length,
+          asset: 0,
+          assetCount: 0,
+          label: "Checking product information",
+          phase: "details",
+          filesDownloaded: 0,
+          filesTotal: 0,
+          filesSkipped: 0,
+          bytesDownloaded: 0,
+        });
+      }
+    },
+    signal,
+  );
+
+  let filesTotal = collection.image?.src ? 1 : 0;
+  for (const detail of productDetails) {
+    if (detail) filesTotal += getProductAssets(detail, origin).length;
   }
 
   const folderPadWidth = Math.max(2, String(uniqueProducts.length).length);
@@ -672,11 +791,19 @@ export async function createProductsArchive(
       productCount: uniqueProducts.length,
       asset: 0,
       assetCount: 0,
-      label: clean.stripImageMetadata ? `Cleaning ${summary.title}` : summary.title,
+      label: `Preparing ${summary.title}`,
+      phase: "media",
+      filesDownloaded: completedFiles,
+      filesTotal,
+      filesSkipped: skippedFiles,
+      bytesDownloaded,
     });
 
     try {
-      const detail = await fetchProductDetail(origin, summary.handle, signal);
+      const detail = productDetails[productIndex];
+      if (!detail) {
+        throw new Error(productDetailErrors[productIndex] ?? "Could not read product details.");
+      }
       const sourceVendor = detail.vendor ?? summary.vendor ?? null;
       const cleanSeoTitle = stripSourceBrandText(detail.title, sourceVendor, origin);
       const seoBaseHandle = slugifySeo(cleanSeoTitle, 52);
@@ -730,6 +857,24 @@ export async function createProductsArchive(
               neutralizeDate: clean.removeSourceFootprint,
               returnBytes: capturePrimary,
               signal,
+              onBytesReceived: (byteCount) => {
+                bytesDownloaded += byteCount;
+                const now = Date.now();
+                if (now - lastByteProgressAt < 120) return;
+                lastByteProgressAt = now;
+                onProgress({
+                  product: productIndex + 1,
+                  productCount: uniqueProducts.length,
+                  asset: processedAssets,
+                  assetCount: assets.length,
+                  label: `Downloading ${summary.title} · ${asset.label}`,
+                  phase: "media",
+                  filesDownloaded: completedFiles,
+                  filesTotal,
+                  filesSkipped: skippedFiles,
+                  bytesDownloaded,
+                });
+              },
             });
             const savedRelativePath = saved.path.startsWith(`${productFolder}/`)
               ? saved.path.slice(productFolder.length + 1)
@@ -754,6 +899,9 @@ export async function createProductsArchive(
             if (signal?.aborted || (cause instanceof Error && cause.name === "AbortError")) {
               throw createAbortError();
             }
+            recordFailure(
+              `${summary.title} · ${asset.label}: ${cause instanceof Error ? cause.message : "Download failed."}`,
+            );
             recordedMedia[assetIndex] = {
               path: asset.path,
               url: asset.url,
@@ -769,6 +917,11 @@ export async function createProductsArchive(
               productCount: uniqueProducts.length,
               asset: processedAssets,
               assetCount: assets.length,
+              phase: "media",
+              filesDownloaded: completedFiles,
+              filesTotal,
+              filesSkipped: skippedFiles,
+              bytesDownloaded,
               label:
                 clean.stripImageMetadata && asset.kind === "image"
                   ? `${summary.title} · Cleaned ${asset.label}`
@@ -884,12 +1037,18 @@ export async function createProductsArchive(
         zip.file(`${productFolder}/product.json`, JSON.stringify(productRecord, null, 2));
       }
 
-      if (assets.length === 0) skippedFiles += 1;
+      if (assets.length === 0) {
+        skippedFiles += 1;
+        recordFailure(`${summary.title}: no downloadable images or videos were found.`);
+      }
     } catch (cause) {
       if (signal?.aborted || (cause instanceof Error && cause.name === "AbortError")) {
         throw createAbortError();
       }
       skippedFiles += 1;
+      recordFailure(
+        `${summary.title}: ${cause instanceof Error ? cause.message : "Product could not be exported."}`,
+      );
     }
   }
 
@@ -897,6 +1056,18 @@ export async function createProductsArchive(
   const cover = collection.image?.src;
   let coverFile: string | null = null;
   if (cover) {
+    onProgress({
+      product: uniqueProducts.length,
+      productCount: uniqueProducts.length,
+      asset: 0,
+      assetCount: 1,
+      label: "Downloading collection cover",
+      phase: "media",
+      filesDownloaded: completedFiles,
+      filesTotal,
+      filesSkipped: skippedFiles,
+      bytesDownloaded,
+    });
     try {
       const coverTarget =
         filenameMode === "seo"
@@ -914,6 +1085,24 @@ export async function createProductsArchive(
           imageTransform,
           neutralizeDate: clean.removeSourceFootprint,
           signal,
+          onBytesReceived: (byteCount) => {
+            bytesDownloaded += byteCount;
+            const now = Date.now();
+            if (now - lastByteProgressAt < 120) return;
+            lastByteProgressAt = now;
+            onProgress({
+              product: uniqueProducts.length,
+              productCount: uniqueProducts.length,
+              asset: 0,
+              assetCount: 1,
+              label: "Downloading collection cover",
+              phase: "media",
+              filesDownloaded: completedFiles,
+              filesTotal,
+              filesSkipped: skippedFiles,
+              bytesDownloaded,
+            });
+          },
         },
       );
       coverFile = savedCover.path.slice(collectionFolder.length + 1);
@@ -924,6 +1113,9 @@ export async function createProductsArchive(
         throw createAbortError();
       }
       skippedFiles += 1;
+      recordFailure(
+        `Collection cover: ${cause instanceof Error ? cause.message : "Download failed."}`,
+      );
     }
   }
 
@@ -1006,6 +1198,19 @@ export async function createProductsArchive(
   }
 
   throwIfAborted(signal);
+  onProgress({
+    product: uniqueProducts.length,
+    productCount: uniqueProducts.length,
+    asset: 0,
+    assetCount: 100,
+    label: "Creating ZIP archive",
+    phase: "archive",
+    filesDownloaded: completedFiles,
+    filesTotal,
+    filesSkipped: skippedFiles,
+    bytesDownloaded,
+    archivePercent: 0,
+  });
   const blob = await zip.generateAsync(
     {
       type: "blob",
@@ -1018,7 +1223,13 @@ export async function createProductsArchive(
         productCount: uniqueProducts.length,
         asset: Math.round(metadata.percent),
         assetCount: 100,
-        label: clean.stripImageMetadata ? "Packing cleaned SEO archive" : "Packing product folders",
+        label: "Creating ZIP archive",
+        phase: "archive",
+        filesDownloaded: completedFiles,
+        filesTotal,
+        filesSkipped: skippedFiles,
+        bytesDownloaded,
+        archivePercent: Math.round(metadata.percent),
       });
     },
   );
@@ -1030,6 +1241,7 @@ export async function createProductsArchive(
           files: completedFiles,
           skipped: skippedFiles,
           products: uniqueProducts.length,
+          ...(failures.length > 0 ? { failures } : {}),
           ...(clean.stripImageMetadata ? { cleanedImages } : {}),
           ...(includeSeoKit ? { seoKitIncluded: seoRecords.length > 0 } : {}),
           ...(includeAdGrowthKit
@@ -1040,6 +1252,7 @@ export async function createProductsArchive(
           files: completedFiles,
           skipped: skippedFiles,
           products: uniqueProducts.length,
+          ...(failures.length > 0 ? { failures } : {}),
         };
 
   return { blob, result };
