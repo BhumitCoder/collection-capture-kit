@@ -142,6 +142,36 @@ function formatExportNotice(
   return `Downloaded ${result.files} ${details.length > 0 ? "cleaned " : "media "}file${result.files === 1 ? "" : "s"} ${folderJoin} ${result.products} ${folderNoun}${result.products === 1 ? "" : "s"}${cleanSuffix}${skippedSuffix}.`;
 }
 
+function formatProgressBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB"];
+  let value = bytes / 1024;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+  return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unitIndex]}`;
+}
+
+function formatProgressDetails(progress: ExportProgress | null): string {
+  if (!progress) return "";
+  const details: string[] = [];
+  if (progress.productCount > 0) {
+    details.push(
+      `Products ${Math.min(progress.product, progress.productCount)}/${progress.productCount}`,
+    );
+  }
+  if (progress.phase === "media" || progress.phase === "archive") {
+    details.push(`Files ${progress.filesDownloaded ?? 0}/${progress.filesTotal ?? 0}`);
+  }
+  if (progress.filesSkipped) {
+    details.push(`${progress.filesSkipped} issue${progress.filesSkipped === 1 ? "" : "s"}`);
+  }
+  if (progress.bytesDownloaded) details.push(formatProgressBytes(progress.bytesDownloaded));
+  return details.join(" · ");
+}
+
 type CleanExportControlProps = {
   options: ArchiveCleanOptions;
   onChange: (next: ArchiveCleanOptions) => void;
@@ -476,6 +506,9 @@ function Index() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [progress, setProgress] = useState<ExportProgress | null>(null);
+  const [exportIssues, setExportIssues] = useState<{ count: number; messages: string[] } | null>(
+    null,
+  );
   const [cleanOptions, setCleanOptions] = useState<ArchiveCleanOptions>(DEFAULT_SEO_CLEAN_OPTIONS);
 
   const collectionsAbortRef = useRef<AbortController | null>(null);
@@ -663,6 +696,19 @@ function Index() {
     setExporting(true);
     setError("");
     setNotice("");
+    setExportIssues(null);
+    setProgress({
+      product: 0,
+      productCount: items.length,
+      asset: 0,
+      assetCount: 0,
+      label: "Preparing product list",
+      phase: "products",
+      filesDownloaded: 0,
+      filesTotal: 0,
+      filesSkipped: 0,
+      bytesDownloaded: 0,
+    });
     try {
       const { blob, result } = await createProductsArchive(
         store,
@@ -675,6 +721,7 @@ function Index() {
       const archiveFilename = getArchiveDownloadFilename(activeCollection.handle, cleanOptions);
       downloadArchive(blob, archiveFilename);
       setNotice(formatExportNotice(result, cleanOptions, "selected"));
+      setExportIssues({ count: result.skipped, messages: result.failures ?? [] });
     } catch (cause) {
       if (controller.signal.aborted || isAbortError(cause)) {
         setNotice("Export cancelled.");
@@ -695,6 +742,19 @@ function Index() {
     setExporting(true);
     setError("");
     setNotice("");
+    setExportIssues(null);
+    setProgress({
+      product: products.length,
+      productCount: Math.max(activeCollection.products_count, products.length),
+      asset: 0,
+      assetCount: 0,
+      label: "Finding collection products",
+      phase: "products",
+      filesDownloaded: 0,
+      filesTotal: 0,
+      filesSkipped: 0,
+      bytesDownloaded: 0,
+    });
     try {
       let allProducts = [...products];
       let nextPage = page;
@@ -716,6 +776,11 @@ function Index() {
           asset: 0,
           assetCount: 0,
           label: "Finding collection products",
+          phase: "products",
+          filesDownloaded: 0,
+          filesTotal: 0,
+          filesSkipped: 0,
+          bytesDownloaded: 0,
         });
       }
       if (!controller.signal.aborted) {
@@ -735,6 +800,7 @@ function Index() {
       const archiveFilename = getArchiveDownloadFilename(activeCollection.handle, cleanOptions);
       downloadArchive(blob, archiveFilename);
       setNotice(formatExportNotice(result, cleanOptions, "collection"));
+      setExportIssues({ count: result.skipped, messages: result.failures ?? [] });
     } catch (cause) {
       if (controller.signal.aborted || isAbortError(cause)) {
         setNotice("Export cancelled.");
@@ -748,8 +814,9 @@ function Index() {
     }
   };
 
-  const progressPercent =
-    progress && progress.productCount > 0
+  const progressPercent = progress?.phase === "archive"
+    ? `${progress.archivePercent ?? 0}%`
+    : progress && progress.productCount > 0
       ? `${Math.min(100, Math.round((progress.product / progress.productCount) * 100))}%`
       : "";
 
@@ -872,6 +939,32 @@ function Index() {
                 size="icon"
                 aria-label="Dismiss error"
                 onClick={() => setError("")}
+              >
+                <X />
+              </Button>
+            </div>
+          )}
+          {exportIssues && (exportIssues.count > 0 || exportIssues.messages.length > 0) && (
+            <div className="message message-error export-issues" role="alert">
+              <div>
+                <strong>
+                  {exportIssues.count} item{exportIssues.count === 1 ? "" : "s"} could not be
+                  added
+                </strong>
+                {exportIssues.messages.length > 0 && (
+                  <ul>
+                    {exportIssues.messages.map((message, index) => (
+                      <li key={`${index}-${message}`}>{message}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label="Dismiss export issues"
+                onClick={() => setExportIssues(null)}
               >
                 <X />
               </Button>
@@ -1113,7 +1206,10 @@ function Index() {
           {exporting && (
             <div className="export-progress" role="status" aria-live="polite">
               <LoaderCircle className="animate-spin" />
-              <span>{progress?.label ?? "Preparing download…"}</span>
+              <div className="export-progress-copy">
+                <span>{progress?.label ?? "Preparing download…"}</span>
+                <span>{formatProgressDetails(progress)}</span>
+              </div>
               <span>{progressPercent}</span>
             </div>
           )}
@@ -1167,7 +1263,10 @@ function Index() {
           {exporting ? (
             <div className="export-progress" role="status" aria-live="polite">
               <LoaderCircle className="animate-spin" />
-              <span>{progress?.label ?? "Preparing download…"}</span>
+              <div className="export-progress-copy">
+                <span>{progress?.label ?? "Preparing download…"}</span>
+                <span>{formatProgressDetails(progress)}</span>
+              </div>
               <span>{progressPercent}</span>
             </div>
           ) : isCleanModeActive(cleanOptions) ? (

@@ -12,7 +12,9 @@ import {
   getProductAssets,
   getStoreOrigin,
   NEUTRAL_ZIP_DATE,
+  NO_CLEAN_OPTIONS,
   safeAssetName,
+  type ExportProgress,
   type ShopifyCollection,
   type ShopifyProductDetail,
 } from "@/lib/shopify-storefront";
@@ -398,5 +400,71 @@ describe("shopify storefront helpers", () => {
       ?.async("text");
     expect(schemaText).toContain("timesjewels.com");
     expect(schemaText?.toLowerCase()).not.toContain("stienhardt");
+  });
+
+  it("reports completed file counts and per-file download errors", async () => {
+    const collection: ShopifyCollection = {
+      id: 20,
+      title: "Halo Rings",
+      handle: "halo-rings",
+      products_count: 1,
+      image: null,
+    };
+    const detail: ShopifyProductDetail = {
+      id: 303,
+      title: "Round Halo Ring",
+      handle: "round-halo-ring",
+      media: [
+        {
+          id: 1,
+          media_type: "image",
+          src: "https://cdn.shopify.com/products/round-halo-ring.jpg",
+        },
+      ],
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.startsWith("/api/shopify?")) {
+        return new Response(JSON.stringify(detail), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.startsWith("https://cdn.shopify.com/")) {
+        return new Response("CDN unavailable", { status: 503 });
+      }
+      if (url.startsWith("/api/media?")) {
+        return new Response(JSON.stringify({ error: "CDN temporarily unavailable." }), {
+          status: 502,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const progress: ExportProgress[] = [];
+    const { result } = await createProductsArchive(
+      "https://example-jeweler.com",
+      collection,
+      [{ id: 303, title: "Round Halo Ring", handle: "round-halo-ring", images: [] }],
+      (update) => progress.push(update),
+      undefined,
+      NO_CLEAN_OPTIONS,
+    );
+
+    expect(result).toEqual({
+      files: 0,
+      skipped: 1,
+      products: 1,
+      failures: ["Round Halo Ring · Image 1: CDN temporarily unavailable."],
+    });
+    expect(
+      progress.some((update) => update.phase === "media" && update.filesTotal === 1),
+    ).toBe(true);
+    const finalProgress = progress.at(-1);
+    expect(finalProgress?.filesDownloaded).toBe(0);
+    expect(finalProgress?.filesTotal).toBe(1);
+    expect(finalProgress?.filesSkipped).toBe(1);
   });
 });

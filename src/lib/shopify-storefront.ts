@@ -702,19 +702,6 @@ export async function createProductsArchive(
   const seoRecords: ProductSeoRecord[] = [];
   const adKitRecords: ProductAdKitRecord[] = [];
 
-  onProgress({
-    product: 0,
-    productCount: uniqueProducts.length,
-    asset: 0,
-    assetCount: 0,
-    label: "Product details ready",
-    phase: "media",
-    filesDownloaded: 0,
-    filesTotal,
-    filesSkipped: 0,
-    bytesDownloaded: 0,
-  });
-
   const uniqueProducts: ShopifyProductSummary[] = [];
   const seenHandles = new Set<string>();
   for (const product of products) {
@@ -724,6 +711,19 @@ export async function createProductsArchive(
     }
   }
 
+  let filesTotal = 0;
+  onProgress({
+    product: 0,
+    productCount: uniqueProducts.length,
+    asset: 0,
+    assetCount: 0,
+    label: "Checking product information",
+    phase: "details",
+    filesDownloaded: 0,
+    filesTotal,
+    filesSkipped: 0,
+    bytesDownloaded: 0,
+  });
 
   const productDetails: Array<ShopifyProductDetail | undefined> = new Array(
     uniqueProducts.length,
@@ -755,7 +755,7 @@ export async function createProductsArchive(
           phase: "details",
           filesDownloaded: 0,
           filesTotal: 0,
-          filesSkipped: 0,
+          filesSkipped: productDetailErrors.filter(Boolean).length,
           bytesDownloaded: 0,
         });
       }
@@ -763,10 +763,23 @@ export async function createProductsArchive(
     signal,
   );
 
-  let filesTotal = collection.image?.src ? 1 : 0;
+  filesTotal = collection.image?.src ? 1 : 0;
   for (const detail of productDetails) {
     if (detail) filesTotal += getProductAssets(detail, origin).length;
   }
+  skippedFiles = productDetailErrors.filter(Boolean).length;
+  onProgress({
+    product: 0,
+    productCount: uniqueProducts.length,
+    asset: 0,
+    assetCount: 0,
+    label: "Product details ready",
+    phase: "media",
+    filesDownloaded: 0,
+    filesTotal,
+    filesSkipped: skippedFiles,
+    bytesDownloaded: 0,
+  });
 
   const folderPadWidth = Math.max(2, String(uniqueProducts.length).length);
   const usedFolderNames = new Set<string>();
@@ -799,11 +812,15 @@ export async function createProductsArchive(
       bytesDownloaded,
     });
 
+    const detail = productDetails[productIndex];
+    if (!detail) {
+      recordFailure(
+        `${summary.title}: ${productDetailErrors[productIndex] ?? "Could not read product details."}`,
+      );
+      continue;
+    }
+
     try {
-      const detail = productDetails[productIndex];
-      if (!detail) {
-        throw new Error(productDetailErrors[productIndex] ?? "Could not read product details.");
-      }
       const sourceVendor = detail.vendor ?? summary.vendor ?? null;
       const cleanSeoTitle = stripSourceBrandText(detail.title, sourceVendor, origin);
       const seoBaseHandle = slugifySeo(cleanSeoTitle, 52);

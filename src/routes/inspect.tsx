@@ -18,6 +18,8 @@ export const Route = createFileRoute("/inspect")({
         content:
           "Audit image metadata privately on your device and download clean metadata-free copies.",
       },
+      { property: "og:type", content: "website" },
+      { name: "twitter:card", content: "summary" },
     ],
   }),
   component: InspectPage,
