@@ -537,7 +537,7 @@ function Index() {
     filteredProducts.every((product) => selected.has(product.handle));
 
   const openCollection = useCallback(
-    async (collection: ShopifyCollection, storeOrigin = store) => {
+    async (collection: ShopifyCollection, storeOrigin: string) => {
       productsAbortRef.current?.abort();
       const controller = new AbortController();
       productsAbortRef.current = controller;
@@ -574,7 +574,7 @@ function Index() {
         }
       }
     },
-    [store],
+    [],
   );
 
   const loadCollectionList = useCallback(
@@ -901,7 +901,7 @@ function Index() {
                   type="button"
                   key={collection.id}
                   className={`collection-row ${activeCollection?.id === collection.id ? "is-active" : ""}`}
-                  onClick={() => void openCollection(collection)}
+                  onClick={() => void openCollection(collection, store)}
                 >
                   <span className="collection-thumbnail" aria-hidden="true">
                     {collection.image?.src ? (
