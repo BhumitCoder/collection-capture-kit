@@ -72,6 +72,25 @@ function isAbortError(cause: unknown): boolean {
   return cause instanceof Error && cause.name === "AbortError";
 }
 
+const STORE_ADDRESS_STORAGE_KEY = "studio-vault-store-address";
+
+function getInitialStoreAddress(): string {
+  try {
+    const savedAddress = window.localStorage.getItem(STORE_ADDRESS_STORAGE_KEY);
+    return savedAddress ? getStoreOrigin(savedAddress) : DEFAULT_STORE_URL;
+  } catch {
+    return DEFAULT_STORE_URL;
+  }
+}
+
+function persistStoreAddress(address: string): void {
+  try {
+    window.localStorage.setItem(STORE_ADDRESS_STORAGE_KEY, address);
+  } catch {
+    // Keep the catalog usable when browser storage is unavailable.
+  }
+}
+
 function mergeUniqueProducts(
   existing: ShopifyProductSummary[],
   incoming: ShopifyProductSummary[],
@@ -591,13 +610,15 @@ function Index() {
 
       try {
         const origin = getStoreOrigin(nextStore);
+        setStoreInput(origin);
+        persistStoreAddress(origin);
+
         const results = await fetchCollections(origin, controller.signal);
         if (controller.signal.aborted) return;
 
         const sorted = [...results].sort((a, b) => a.title.localeCompare(b.title));
-        setCollections(sorted);
         setStore(origin);
-        setStoreInput(origin);
+        setCollections(sorted);
         setActiveCollection(null);
         setProducts([]);
         setPage(1);
@@ -629,7 +650,7 @@ function Index() {
   );
 
   useEffect(() => {
-    void loadCollectionList(DEFAULT_STORE_URL);
+    void loadCollectionList(getInitialStoreAddress());
     return () => {
       collectionsAbortRef.current?.abort();
       productsAbortRef.current?.abort();

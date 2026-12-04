@@ -7,6 +7,7 @@ import { routeTree } from "@/routeTree.gen";
 describe("Studio Vault pages", () => {
   afterEach(() => {
     cleanup();
+    window.localStorage.removeItem("studio-vault-store-address");
     vi.restoreAllMocks();
   });
 
@@ -161,7 +162,7 @@ describe("Studio Vault pages", () => {
       history: createMemoryHistory({ initialEntries: ["/"] }),
     });
 
-    render(<RouterProvider router={router} />);
+    const { unmount } = render(<RouterProvider router={router} />);
 
     await waitFor(() => {
       expect(screen.getByText("Default Store Ring")).toBeInTheDocument();
@@ -195,5 +196,26 @@ describe("Studio Vault pages", () => {
       defaultCollectionRequestsBeforeSwitch,
     );
     expect(collectionRequestCount("https://example-jeweler.myshopify.com")).toBe(1);
+    expect(window.localStorage.getItem("studio-vault-store-address")).toBe(
+      "https://example-jeweler.myshopify.com",
+    );
+
+    unmount();
+    const refreshedRouter = createRouter({
+      routeTree,
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    render(<RouterProvider router={refreshedRouter} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Custom Store Ring")).toBeInTheDocument();
+      expect(screen.getByLabelText("STORE ADDRESS")).toHaveValue(
+        "https://example-jeweler.myshopify.com",
+      );
+    });
+    expect(collectionRequestCount("https://stienhardt.com")).toBe(
+      defaultCollectionRequestsBeforeSwitch,
+    );
+    expect(collectionRequestCount("https://example-jeweler.myshopify.com")).toBe(2);
   });
 });
