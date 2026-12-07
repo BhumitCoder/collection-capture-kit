@@ -49,6 +49,11 @@ export type ShopifyCollection = {
   image: { src: string; alt?: string | null } | null;
 };
 
+export type CollectionProductSelection = {
+  collection: ShopifyCollection;
+  products: ShopifyProductSummary[];
+};
+
 export type ShopifyProductSummary = {
   id: number;
   title: string;
@@ -643,6 +648,18 @@ async function runWithConcurrency<T>(
   await Promise.all(workers);
 }
 
+function getCollectionArchiveFolder(
+  collection: ShopifyCollection,
+  options?: Partial<ArchiveCleanOptions>,
+): string {
+  const filenameMode = resolveFilenameMode(options);
+  if (filenameMode === "seo") {
+    return slugifySeo(normalizeBrandName(options?.brandName ?? ""), 28);
+  }
+  if (filenameMode === "neutral") return "clean-media";
+  return safeAssetName(collection.handle);
+}
+
 export async function createProductsArchive(
   store: string,
   collection: ShopifyCollection,
@@ -683,12 +700,7 @@ export async function createProductsArchive(
   const origin = getStoreOrigin(store);
   const { default: JSZip } = await import("jszip");
   const zip = new JSZip();
-  const collectionFolder =
-    filenameMode === "seo"
-      ? brandSlug
-      : filenameMode === "neutral"
-        ? "clean-media"
-        : safeAssetName(collection.handle);
+  const collectionFolder = getCollectionArchiveFolder(collection, cleanOptions);
   let completedFiles = 0;
   let skippedFiles = 0;
   let cleanedImages = 0;
@@ -1272,6 +1284,170 @@ export async function createProductsArchive(
           ...(failures.length > 0 ? { failures } : {}),
         };
 
+  return { blob, result };
+}
+
+export async function createCollectionsArchive(
+  store: string,
+  selections: CollectionProductSelection[],
+  onProgress: (progress: ExportProgress) => void,
+  signal?: AbortSignal,
+  cleanOptions?: Partial<ArchiveCleanOptions>,
+): Promise<{ blob: Blob; result: ExportResult }> {
+  const uniqueSelections = selections
+    .map((selection) => {
+      const seen = new Set<string>();
+      return {
+        collection: selection.collection,
+        products: selection.products.filter((product) => {
+          if (seen.has(product.handle)) return false;
+          seen.add(product.handle);
+          return true;
+        }),
+      };
+    })
+    .filter((selection) => selection.products.length > 0);
+
+  if (uniqueSelections.length === 0) {
+    throw new Error("Choose at least one product to download.");
+  }
+
+  const { default: JSZip } = await import("jszip");
+  const combinedZip = new JSZip();
+  const totalProducts = uniqueSelections.reduce((total, item) => total + item.products.length, 0);
+  const folderWidth = String(uniqueSelections.length).length;
+  let completedProducts = 0;
+  let completedFiles = 0;
+  let completedSkipped = 0;
+  let completedBytes = 0;
+  let completedFilesTotal = 0;
+  let cleanedImages = 0;
+  let hasCleanedImageCount = false;
+  let seoKitIncluded = false;
+  let adKitIncluded = false;
+  let adCreativesCreated = 0;
+  const failures: string[] = [];
+
+  for (const [selectionIndex, selection] of uniqueSelections.entries()) {
+    throwIfAborted(signal);
+    let localFilesTotal = 0;
+    const { blob, result } = await createProductsArchive(
+      store,
+      selection.collection,
+      selection.products,
+      (update) => {
+        localFilesTotal = update.filesTotal ?? localFilesTotal;
+        const archivePercent =
+          update.phase === "archive"
+            ? Math.min(
+                90,
+                Math.round(((selectionIndex + (update.archivePercent ?? 0) / 100) / uniqueSelections.length) * 90),
+              )
+            : undefined;
+        onProgress({
+          product: Math.min(totalProducts, completedProducts + update.product),
+          productCount: totalProducts,
+          asset: update.asset,
+          assetCount: update.assetCount,
+          label: `${selection.collection.title} · ${update.label}`,
+          ...(update.phase ? { phase: update.phase } : {}),
+          filesDownloaded: completedFiles + (update.filesDownloaded ?? 0),
+          filesTotal: completedFilesTotal + (update.filesTotal ?? localFilesTotal),
+          filesSkipped: completedSkipped + (update.filesSkipped ?? 0),
+          bytesDownloaded: completedBytes + (update.bytesDownloaded ?? 0),
+          ...(archivePercent !== undefined ? { archivePercent } : {}),
+        });
+      },
+      signal,
+      cleanOptions,
+    );
+
+    throwIfAborted(signal);
+    const { default: CollectionZip } = await import("jszip");
+    const collectionZip = await CollectionZip.loadAsync(blob);
+    const archiveRoot = getCollectionArchiveFolder(selection.collection, cleanOptions);
+    const collectionFolder = cleanOptions?.removeSourceFootprint
+      ? `collection-${String(selectionIndex + 1).padStart(folderWidth, "0")}`
+      : safeAssetName(selection.collection.handle);
+
+    for (const entry of Object.values(collectionZip.files)) {
+      if (entry.dir) continue;
+      const relativePath = entry.name.startsWith(`${archiveRoot}/`)
+        ? entry.name.slice(archiveRoot.length + 1)
+        : entry.name;
+      if (!relativePath) continue;
+      const fileOptions = cleanOptions?.removeSourceFootprint
+        ? { date: NEUTRAL_ZIP_DATE }
+        : { date: entry.date };
+      combinedZip.file(
+        `${collectionFolder}/${relativePath}`,
+        await entry.async("uint8array"),
+        fileOptions,
+      );
+    }
+
+    completedProducts += result.products;
+    completedFiles += result.files;
+    completedSkipped += result.skipped;
+    completedBytes += 0;
+    completedFilesTotal += localFilesTotal;
+    cleanedImages += result.cleanedImages ?? 0;
+    hasCleanedImageCount ||= result.cleanedImages !== undefined;
+    seoKitIncluded ||= Boolean(result.seoKitIncluded);
+    adKitIncluded ||= Boolean(result.adKitIncluded);
+    adCreativesCreated += result.adCreativesCreated ?? 0;
+    for (const failure of result.failures ?? []) {
+      if (failures.length >= 10) break;
+      failures.push(failure);
+    }
+  }
+
+  throwIfAborted(signal);
+  onProgress({
+    product: totalProducts,
+    productCount: totalProducts,
+    asset: 0,
+    assetCount: 100,
+    label: "Combining collection folders",
+    phase: "archive",
+    filesDownloaded: completedFiles,
+    filesTotal: completedFilesTotal,
+    filesSkipped: completedSkipped,
+    bytesDownloaded: completedBytes,
+    archivePercent: 90,
+  });
+  const blob = await combinedZip.generateAsync(
+    {
+      type: "blob",
+      compression: "STORE",
+      ...(cleanOptions?.removeSourceFootprint ? { comment: "" } : {}),
+    },
+    (metadata) => {
+      onProgress({
+        product: totalProducts,
+        productCount: totalProducts,
+        asset: Math.round(metadata.percent),
+        assetCount: 100,
+        label: "Combining collection folders",
+        phase: "archive",
+        filesDownloaded: completedFiles,
+        filesTotal: completedFilesTotal,
+        filesSkipped: completedSkipped,
+        bytesDownloaded: completedBytes,
+        archivePercent: 90 + Math.round(metadata.percent / 10),
+      });
+    },
+  );
+
+  const result: ExportResult = {
+    files: completedFiles,
+    skipped: completedSkipped,
+    products: completedProducts,
+    ...(failures.length > 0 ? { failures } : {}),
+    ...(hasCleanedImageCount ? { cleanedImages } : {}),
+    ...(cleanOptions?.includeSeoKit ? { seoKitIncluded } : {}),
+    ...(cleanOptions?.includeAdGrowthKit ? { adKitIncluded, adCreativesCreated } : {}),
+  };
   return { blob, result };
 }
 
