@@ -9,6 +9,7 @@ describe("Studio Vault pages", () => {
     cleanup();
     window.localStorage.removeItem("studio-vault-store-address");
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("renders the catalog error banner even when no collection is active", async () => {
@@ -217,5 +218,162 @@ describe("Studio Vault pages", () => {
       defaultCollectionRequestsBeforeSwitch,
     );
     expect(collectionRequestCount("https://example-jeweler.myshopify.com")).toBe(2);
+  });
+
+  it("selects all products across multiple collections and every product page", async () => {
+    const makeProduct = (prefix: string, index: number) => ({
+      id: prefix === "ring" ? 1000 + index : 2000 + index,
+      title: `${prefix === "ring" ? "Ring" : "Earring"} ${String(index).padStart(2, "0")}`,
+      handle: `${prefix}-${index}`,
+      images: [],
+    });
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const requestUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const url = new URL(requestUrl, window.location.origin);
+      const type = url.searchParams.get("type");
+      if (type === "collections") {
+        return new Response(
+          JSON.stringify({
+            collections: [
+              {
+                id: 1,
+                title: "Rings",
+                handle: "rings",
+                products_count: 25,
+                image: null,
+              },
+              {
+                id: 2,
+                title: "Earrings",
+                handle: "earrings",
+                products_count: 1,
+                image: null,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      const handle = url.searchParams.get("handle");
+      const page = Number(url.searchParams.get("page"));
+      const pageProducts =
+        handle === "rings"
+          ? page === 1
+            ? Array.from({ length: 24 }, (_, index) => makeProduct("ring", index + 1))
+            : [makeProduct("ring", 25)]
+          : [makeProduct("earring", 1)];
+      return new Response(JSON.stringify({ products: pageProducts }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const router = createRouter({
+      routeTree,
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    render(<RouterProvider router={router} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Earring 01")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+    expect(screen.getByRole("checkbox", { name: "Select collection Rings" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select collection Earrings" })).toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: "Select all products" }));
+    await waitFor(() => {
+      expect(screen.getByText(/26 products selected/i)).toBeInTheDocument();
+    });
+
+    const ringPagesRequested = fetchMock.mock.calls.filter(([input]) => {
+      const requestUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const url = new URL(requestUrl, window.location.origin);
+      return url.searchParams.get("type") === "products" && url.searchParams.get("handle") === "rings";
+    });
+    expect(ringPagesRequested.some(([input]) => {
+      const requestUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      return new URL(requestUrl, window.location.origin).searchParams.get("page") === "2";
+    })).toBe(true);
+  });
+
+  it("loads the next product page automatically when the list reaches its scroll sentinel", async () => {
+    class ImmediateIntersectionObserver {
+      root: Element | Document | null = null;
+      rootMargin = "";
+      thresholds: number[] = [];
+
+      constructor(private readonly callback: IntersectionObserverCallback) {}
+
+      observe(target: Element) {
+        this.callback([{ isIntersecting: true, target } as IntersectionObserverEntry], this);
+      }
+
+      unobserve() {}
+      disconnect() {}
+      takeRecords(): IntersectionObserverEntry[] {
+        return [];
+      }
+    }
+    vi.stubGlobal("IntersectionObserver", ImmediateIntersectionObserver);
+
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const requestUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const url = new URL(requestUrl, window.location.origin);
+      if (url.searchParams.get("type") === "collections") {
+        return new Response(
+          JSON.stringify({
+            collections: [
+              {
+                id: 1,
+                title: "Rings",
+                handle: "rings",
+                products_count: 25,
+                image: null,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      const page = Number(url.searchParams.get("page"));
+      const products =
+        page === 1
+          ? Array.from({ length: 24 }, (_, index) => ({
+              id: index + 1,
+              title: `Ring ${String(index + 1).padStart(2, "0")}`,
+              handle: `ring-${index + 1}`,
+              images: [],
+            }))
+          : [{ id: 25, title: "Ring 25", handle: "ring-25", images: [] }];
+      return new Response(JSON.stringify({ products }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const router = createRouter({
+      routeTree,
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    render(<RouterProvider router={router} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Ring 25")).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("button", { name: /Load more products/i })).not.toBeInTheDocument();
+    expect(
+      fetchMock.mock.calls.some(([input]) => {
+        const requestUrl =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const url = new URL(requestUrl, window.location.origin);
+        return url.searchParams.get("type") === "products" && url.searchParams.get("page") === "2";
+      }),
+    ).toBe(true);
   });
 });

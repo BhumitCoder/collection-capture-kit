@@ -383,6 +383,24 @@
   min-height: 38px;
   margin: 0 3px 12px;
 }
+.collection-selection-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 3px 9px;
+  color: var(--muted-foreground);
+  font-size: 10px;
+}
+.collection-selection-tools > div {
+  display: flex;
+  gap: 2px;
+}
+.collection-selection-tools button {
+  height: 27px;
+  padding: 0 7px;
+  font-size: 10px;
+}
 .sidebar-search > svg,
 .product-search > svg {
   width: 15px;
@@ -433,6 +451,35 @@
   transition:
     background 150ms ease,
     border-color 150ms ease;
+}
+.collection-row-main {
+  min-width: 0;
+  min-height: 43px;
+  flex: 1;
+  justify-content: flex-start;
+  gap: 10px;
+  border-radius: 0;
+  padding: 0;
+  color: var(--foreground);
+  text-align: left;
+}
+.collection-row-main:hover {
+  background: transparent;
+}
+.collection-select {
+  display: grid;
+  width: 26px;
+  height: 34px;
+  flex: 0 0 26px;
+  place-items: center;
+  cursor: pointer;
+}
+.collection-select input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
 }
 .collection-row:hover {
   border-color: var(--border);
@@ -851,9 +898,20 @@
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
-.load-more-row {
+.products-scroll-sentinel {
+  display: flex;
+  min-height: 38px;
+  align-items: center;
   justify-content: center;
-  padding: 8px 0 20px;
+  gap: 8px;
+  padding: 5px 0 16px;
+  color: var(--muted-foreground);
+  font-size: 10px;
+}
+.products-scroll-sentinel svg {
+  width: 14px;
+  height: 14px;
+  color: var(--primary);
 }
 .end-of-list {
   justify-content: center;
@@ -1706,8 +1764,16 @@
   }
   .collection-row {
     min-height: 54px;
-    gap: 6px;
+    gap: 4px;
     padding: 5px;
+  }
+  .collection-row-main {
+    min-height: 42px;
+    gap: 5px;
+  }
+  .collection-select {
+    width: 22px;
+    flex-basis: 22px;
   }
   .collection-thumbnail {
     width: 31px;
@@ -1733,7 +1799,7 @@
     font-size: 9px;
   }
   .catalog-area {
-    padding: 13px 14px 100px;
+    padding: 13px 14px 150px;
   }
   .breadcrumb-line {
     margin-bottom: 12px;
@@ -1824,24 +1890,6 @@
   .export-progress {
     order: 3;
     flex-basis: 100%;
-  }
-  .download-nudge {
-    right: 8px;
-    bottom: 8px;
-    left: 8px;
-    flex-wrap: wrap;
-    gap: 7px;
-    padding: 8px;
-  }
-  .download-nudge > span {
-    flex: 1 1 100%;
-    font-size: 9.5px;
-  }
-  .download-nudge button {
-    min-height: 34px;
-    padding-right: 8px;
-    padding-left: 8px;
-    font-size: 10px;
   }
   .empty-library {
     min-height: 360px;

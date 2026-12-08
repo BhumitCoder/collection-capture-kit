@@ -6,7 +6,6 @@ import {
   ArrowRight,
   Check,
   CheckCheck,
-  ChevronDown,
   Gem,
   Image as ImageIcon,
   LoaderCircle,
@@ -26,6 +25,7 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import type { ImageFrameMode, ImageOutputFormat } from "@/lib/image-forensics";
 import {
+  createCollectionsArchive,
   createProductsArchive,
   DEFAULT_SEO_CLEAN_OPTIONS,
   DEFAULT_STORE_URL,
@@ -43,6 +43,7 @@ import {
   type ArchiveFilenameMode,
   type ExportProgress,
   type ExportResult,
+  type CollectionProductSelection,
   type ShopifyCollection,
   type ShopifyProductSummary,
 } from "@/lib/shopify-storefront";
@@ -518,9 +519,16 @@ function Index() {
   const [hasMore, setHasMore] = useState(false);
   const [collectionSearch, setCollectionSearch] = useState("");
   const [productSearch, setProductSearch] = useState("");
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [selectedCollectionHandles, setSelectedCollectionHandles] = useState<Set<string>>(
+    new Set(),
+  );
+  const [selectedProductsByCollection, setSelectedProductsByCollection] = useState<
+    Map<string, ShopifyProductSummary[]>
+  >(new Map());
   const [loadingCollections, setLoadingCollections] = useState(false);
   const [loadingProducts, setLoadingProducts] = useState(false);
+  const [selectingAllProducts, setSelectingAllProducts] = useState(false);
+  const [bulkSelectionStatus, setBulkSelectionStatus] = useState("");
   const [exporting, setExporting] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -533,6 +541,8 @@ function Index() {
   const collectionsAbortRef = useRef<AbortController | null>(null);
   const productsAbortRef = useRef<AbortController | null>(null);
   const exportAbortRef = useRef<AbortController | null>(null);
+  const selectAllAbortRef = useRef<AbortController | null>(null);
+  const productsLoadSentinelRef = useRef<HTMLDivElement | null>(null);
 
   const filteredCollections = useMemo(() => {
     const query = collectionSearch.trim().toLowerCase();
@@ -540,20 +550,58 @@ function Index() {
     return collections.filter((item) => item.title.toLowerCase().includes(query));
   }, [collections, collectionSearch]);
 
+  const selectedCollections = useMemo(
+    () => collections.filter((collection) => selectedCollectionHandles.has(collection.handle)),
+    [collections, selectedCollectionHandles],
+  );
+
+  const productSelectionTargets =
+    selectedCollections.length > 0 ? selectedCollections : activeCollection ? [activeCollection] : [];
+
   const filteredProducts = useMemo(() => {
     const query = productSearch.trim().toLowerCase();
     if (!query) return products;
     return products.filter((product) => product.title.toLowerCase().includes(query));
   }, [products, productSearch]);
 
-  const selectedProducts = useMemo(
-    () => products.filter((product) => selected.has(product.handle)),
-    [products, selected],
+  const activeSelectedProducts = useMemo(
+    () =>
+      activeCollection
+        ? (selectedProductsByCollection.get(activeCollection.handle) ?? [])
+        : [],
+    [activeCollection, selectedProductsByCollection],
+  );
+
+  const selectedProductHandles = useMemo(
+    () => new Set(activeSelectedProducts.map((product) => product.handle)),
+    [activeSelectedProducts],
+  );
+
+  const selectedProductsCount = useMemo(
+    () =>
+      Array.from(selectedProductsByCollection.values()).reduce(
+        (total, selectedItems) => total + selectedItems.length,
+        0,
+      ),
+    [selectedProductsByCollection],
+  );
+
+  const selectedProductSelections = useMemo<CollectionProductSelection[]>(
+    () =>
+      collections.flatMap((collection) => {
+        const selectedItems = selectedProductsByCollection.get(collection.handle) ?? [];
+        return selectedItems.length > 0 ? [{ collection, products: selectedItems }] : [];
+      }),
+    [collections, selectedProductsByCollection],
   );
 
   const allVisibleSelected =
     filteredProducts.length > 0 &&
-    filteredProducts.every((product) => selected.has(product.handle));
+    filteredProducts.every((product) => selectedProductHandles.has(product.handle));
+
+  const allVisibleCollectionsSelected =
+    filteredCollections.length > 0 &&
+    filteredCollections.every((collection) => selectedCollectionHandles.has(collection.handle));
 
   const openCollection = useCallback(
     async (collection: ShopifyCollection, storeOrigin: string) => {
@@ -565,7 +613,6 @@ function Index() {
       setProducts([]);
       setPage(1);
       setHasMore(false);
-      setSelected(new Set());
       setProductSearch("");
       setError("");
       setNotice("");
@@ -600,6 +647,8 @@ function Index() {
     async (nextStore: string) => {
       collectionsAbortRef.current?.abort();
       productsAbortRef.current?.abort();
+      selectAllAbortRef.current?.abort();
+      setSelectingAllProducts(false);
       const controller = new AbortController();
       collectionsAbortRef.current = controller;
 
@@ -623,7 +672,8 @@ function Index() {
         setProducts([]);
         setPage(1);
         setHasMore(false);
-        setSelected(new Set());
+        setSelectedCollectionHandles(new Set());
+        setSelectedProductsByCollection(new Map());
 
         if (sorted.length === 0) {
           setNotice("No public collections were found for this store.");
@@ -638,7 +688,8 @@ function Index() {
         setCollections([]);
         setActiveCollection(null);
         setProducts([]);
-        setSelected(new Set());
+        setSelectedCollectionHandles(new Set());
+        setSelectedProductsByCollection(new Map());
         setError(cause instanceof Error ? cause.message : "Could not read this store.");
       } finally {
         if (collectionsAbortRef.current === controller) {
@@ -655,11 +706,12 @@ function Index() {
       collectionsAbortRef.current?.abort();
       productsAbortRef.current?.abort();
       exportAbortRef.current?.abort();
+      selectAllAbortRef.current?.abort();
     };
   }, [loadCollectionList]);
 
-  const loadMore = async () => {
-    if (!activeCollection || loadingProducts) return;
+  const loadMore = useCallback(async () => {
+    if (!activeCollection || loadingProducts || !hasMore || productSearch) return;
     productsAbortRef.current?.abort();
     const controller = new AbortController();
     productsAbortRef.current = controller;
@@ -686,32 +738,164 @@ function Index() {
         setLoadingProducts(false);
       }
     }
-  };
+  }, [activeCollection, hasMore, loadingProducts, page, productSearch, store]);
 
-  const toggleProduct = (handle: string) => {
-    setSelected((current) => {
-      const next = new Set(current);
-      if (next.has(handle)) next.delete(handle);
-      else next.add(handle);
+  useEffect(() => {
+    const sentinel = productsLoadSentinelRef.current;
+    if (
+      !sentinel ||
+      !activeCollection ||
+      !hasMore ||
+      loadingProducts ||
+      productSearch ||
+      typeof IntersectionObserver === "undefined"
+    ) {
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) void loadMore();
+      },
+      { rootMargin: "520px 0px" },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [activeCollection, hasMore, loadMore, loadingProducts, productSearch]);
+
+  const toggleProduct = (product: ShopifyProductSummary) => {
+    if (!activeCollection) return;
+    setSelectedProductsByCollection((current) => {
+      const next = new Map(current);
+      const existing = next.get(activeCollection.handle) ?? [];
+      const isSelected = existing.some((item) => item.handle === product.handle);
+      const updated = isSelected
+        ? existing.filter((item) => item.handle !== product.handle)
+        : [...existing, product];
+      if (updated.length > 0) next.set(activeCollection.handle, updated);
+      else next.delete(activeCollection.handle);
       return next;
     });
   };
 
   const toggleVisibleProducts = () => {
-    setSelected((current) => {
-      const next = new Set(current);
-      if (allVisibleSelected) filteredProducts.forEach((product) => next.delete(product.handle));
-      else filteredProducts.forEach((product) => next.add(product.handle));
+    if (!activeCollection) return;
+    setSelectedProductsByCollection((current) => {
+      const next = new Map(current);
+      const existing = next.get(activeCollection.handle) ?? [];
+      const updated = allVisibleSelected
+        ? existing.filter((product) => !filteredProducts.some((visible) => visible.handle === product.handle))
+        : mergeUniqueProducts(existing, filteredProducts);
+      if (updated.length > 0) next.set(activeCollection.handle, updated);
+      else next.delete(activeCollection.handle);
       return next;
     });
+  };
+
+  const toggleVisibleCollections = () => {
+    setSelectedCollectionHandles((current) => {
+      const next = new Set(current);
+      if (allVisibleCollectionsSelected) {
+        filteredCollections.forEach((collection) => next.delete(collection.handle));
+      } else {
+        filteredCollections.forEach((collection) => next.add(collection.handle));
+      }
+      return next;
+    });
+  };
+
+  const toggleCollection = (handle: string, checked: boolean) => {
+    setSelectedCollectionHandles((current) => {
+      const next = new Set(current);
+      if (checked) next.add(handle);
+      else next.delete(handle);
+      return next;
+    });
+  };
+
+  const selectAllProductsFromCollections = async () => {
+    if (productSelectionTargets.length === 0 || selectingAllProducts || exporting) return;
+    const controller = new AbortController();
+    selectAllAbortRef.current = controller;
+    setSelectingAllProducts(true);
+    setBulkSelectionStatus("Preparing collection product lists…");
+    setError("");
+    setNotice("");
+
+    try {
+      const gatheredSelections: CollectionProductSelection[] = [];
+      for (const collection of productSelectionTargets) {
+        let currentPage = 1;
+        let pageResults: ShopifyProductSummary[] = [];
+        let allProducts: ShopifyProductSummary[] = [];
+        do {
+          pageResults = await fetchCollectionProducts(
+            store,
+            collection.handle,
+            currentPage,
+            controller.signal,
+          );
+          if (controller.signal.aborted) return;
+          allProducts = mergeUniqueProducts(allProducts, pageResults);
+          const expected = collection.products_count > 0 ? `/${collection.products_count}` : "";
+          setBulkSelectionStatus(
+            `${collection.title} · ${allProducts.length}${expected} products found`,
+          );
+          currentPage += 1;
+        } while (pageResults.length === SHOPIFY_PAGE_SIZE);
+        gatheredSelections.push({ collection, products: allProducts });
+      }
+
+      if (controller.signal.aborted) return;
+      setSelectedProductsByCollection((current) => {
+        const next = new Map(current);
+        for (const selection of gatheredSelections) {
+          if (selection.products.length > 0) {
+            next.set(selection.collection.handle, selection.products);
+          } else {
+            next.delete(selection.collection.handle);
+          }
+        }
+        return next;
+      });
+
+      const totalProducts = gatheredSelections.reduce(
+        (total, selection) => total + selection.products.length,
+        0,
+      );
+      const activeSelection = gatheredSelections.find(
+        (selection) => selection.collection.handle === activeCollection?.handle,
+      );
+      if (activeSelection) {
+        setProducts(activeSelection.products);
+        setPage(Math.max(1, Math.ceil(activeSelection.products.length / SHOPIFY_PAGE_SIZE)));
+        setHasMore(false);
+      }
+      setBulkSelectionStatus(
+        `Selected ${totalProducts} products from ${gatheredSelections.length} collection${gatheredSelections.length === 1 ? "" : "s"}.`,
+      );
+    } catch (cause) {
+      if (controller.signal.aborted || isAbortError(cause)) {
+        setNotice("Product selection cancelled.");
+      } else {
+        setError(cause instanceof Error ? cause.message : "Could not select collection products.");
+      }
+    } finally {
+      if (selectAllAbortRef.current === controller) {
+        selectAllAbortRef.current = null;
+        setSelectingAllProducts(false);
+      }
+    }
   };
 
   const cancelExport = () => {
     exportAbortRef.current?.abort();
   };
 
-  const exportProducts = async (items = selectedProducts) => {
-    if (!activeCollection || items.length === 0 || exporting) return;
+  const exportProducts = async () => {
+    if (selectedProductSelections.length === 0 || exporting || selectingAllProducts) return;
+    const firstSelection = selectedProductSelections[0];
+    if (!firstSelection) return;
     const controller = new AbortController();
     exportAbortRef.current = controller;
     setExporting(true);
@@ -720,7 +904,7 @@ function Index() {
     setExportIssues(null);
     setProgress({
       product: 0,
-      productCount: items.length,
+      productCount: selectedProductsCount,
       asset: 0,
       assetCount: 0,
       label: "Preparing product list",
@@ -731,15 +915,17 @@ function Index() {
       bytesDownloaded: 0,
     });
     try {
-      const { blob, result } = await createProductsArchive(
+      const { blob, result } = await createCollectionsArchive(
         store,
-        activeCollection,
-        items,
+        selectedProductSelections,
         setProgress,
         controller.signal,
         cleanOptions,
       );
-      const archiveFilename = getArchiveDownloadFilename(activeCollection.handle, cleanOptions);
+      const archiveFilename = getArchiveDownloadFilename(
+        selectedProductSelections.length > 1 ? "selected-collections" : firstSelection.collection.handle,
+        cleanOptions,
+      );
       downloadArchive(blob, archiveFilename);
       setNotice(formatExportNotice(result, cleanOptions, "selected"));
       setExportIssues({ count: result.skipped, messages: result.failures ?? [] });
@@ -757,7 +943,7 @@ function Index() {
   };
 
   const exportVisibleCollection = async () => {
-    if (!activeCollection || exporting || products.length === 0) return;
+    if (!activeCollection || exporting || selectingAllProducts || products.length === 0) return;
     const controller = new AbortController();
     exportAbortRef.current = controller;
     setExporting(true);

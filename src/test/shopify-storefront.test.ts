@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { extractImageStructure } from "@/lib/image-forensics";
 import {
   createProductsArchive,
+  createCollectionsArchive,
   DEFAULT_SEO_CLEAN_OPTIONS,
   FULL_CLEAN_OPTIONS,
   getArchiveDownloadFilename,
@@ -16,6 +17,7 @@ import {
   safeAssetName,
   type ExportProgress,
   type ShopifyCollection,
+  type CollectionProductSelection,
   type ShopifyProductDetail,
 } from "@/lib/shopify-storefront";
 
@@ -466,5 +468,67 @@ describe("shopify storefront helpers", () => {
     expect(finalProgress?.filesDownloaded).toBe(0);
     expect(finalProgress?.filesTotal).toBe(1);
     expect(finalProgress?.filesSkipped).toBe(1);
+  });
+
+  it("keeps products in separate collection folders in a combined archive", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(typeof input === "string" ? input : input.toString(), "http://localhost");
+      const handle = url.searchParams.get("handle") ?? "";
+      const productId = handle === "gold-band" ? 501 : 502;
+      return new Response(
+        JSON.stringify({
+          id: productId,
+          title: handle === "gold-band" ? "Gold Band" : "Pearl Studs",
+          handle,
+          images: [],
+          media: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const selections: CollectionProductSelection[] = [
+      {
+        collection: {
+          id: 51,
+          title: "Bands",
+          handle: "bands",
+          products_count: 1,
+          image: null,
+        },
+        products: [{ id: 501, title: "Gold Band", handle: "gold-band", images: [] }],
+      },
+      {
+        collection: {
+          id: 52,
+          title: "Stud Earrings",
+          handle: "stud-earrings",
+          products_count: 1,
+          image: null,
+        },
+        products: [{ id: 502, title: "Pearl Studs", handle: "pearl-studs", images: [] }],
+      },
+    ];
+
+    const { blob, result } = await createCollectionsArchive(
+      "https://example-jeweler.com",
+      selections,
+      () => {},
+      undefined,
+      NO_CLEAN_OPTIONS,
+    );
+    const zipBytes = await new Promise<ArrayBuffer>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as ArrayBuffer);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsArrayBuffer(blob);
+    });
+    const archive = await JSZip.loadAsync(zipBytes);
+    const files = Object.keys(archive.files).filter((name) => !archive.files[name]?.dir);
+
+    expect(result.products).toBe(2);
+    expect(files).toContain("bands/products/gold-band/product.json");
+    expect(files).toContain("stud-earrings/products/pearl-studs/product.json");
+    expect(files).not.toContain("bands/products/pearl-studs/product.json");
   });
 });
