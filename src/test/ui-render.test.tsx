@@ -285,7 +285,8 @@ describe("Studio Vault pages", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Select all products" }));
     await waitFor(() => {
-      expect(screen.getByText(/26 products selected/i)).toBeInTheDocument();
+      const selectedCount = screen.getByText("26");
+      expect(selectedCount.parentElement).toHaveTextContent("26 products selected");
     });
 
     const ringPagesRequested = fetchMock.mock.calls.filter(([input]) => {
@@ -305,6 +306,7 @@ describe("Studio Vault pages", () => {
     class ImmediateIntersectionObserver {
       root: Element | Document | null = null;
       rootMargin = "";
+      scrollMargin = "";
       thresholds: number[] = [];
 
       constructor(private readonly callback: IntersectionObserverCallback) {}

@@ -438,6 +438,20 @@
   scrollbar-color: var(--border) transparent;
   scrollbar-width: thin;
 }
+.collection-selection-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 2px 6px;
+  color: var(--muted-foreground);
+  font-size: 10px;
+}
+.collection-selection-toolbar button {
+  min-height: 28px;
+  padding: 0 9px;
+  font-size: 10px;
+}
 .collection-row {
   width: 100%;
   min-height: 59px;
@@ -453,6 +467,7 @@
     border-color 150ms ease;
 }
 .collection-row-main {
+  display: flex;
   min-width: 0;
   min-height: 43px;
   flex: 1;
@@ -480,6 +495,20 @@
   margin: 0;
   accent-color: var(--primary);
   cursor: pointer;
+}
+.products-load-sentinel {
+  display: flex;
+  min-height: 34px;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--muted-foreground);
+  font-size: 11px;
+}
+.products-load-sentinel svg {
+  width: 14px;
+  height: 14px;
+  color: var(--primary);
 }
 .collection-row:hover {
   border-color: var(--border);
@@ -1008,6 +1037,14 @@
 .dock-selection strong {
   color: var(--foreground);
   font-size: 13px;
+}
+.bulk-selection-status {
+  max-width: 190px;
+  overflow: hidden;
+  color: var(--muted-foreground);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .dock-check {
   display: grid;
@@ -1761,6 +1798,9 @@
     max-height: 104px;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 2px;
+  }
+  .collection-selection-toolbar {
+    margin-bottom: 5px;
   }
   .collection-row {
     min-height: 54px;

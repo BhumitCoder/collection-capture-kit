@@ -614,6 +614,7 @@ function Index() {
       setPage(1);
       setHasMore(false);
       setProductSearch("");
+      setBulkSelectionStatus("");
       setError("");
       setNotice("");
       setLoadingProducts(true);
@@ -649,6 +650,7 @@ function Index() {
       productsAbortRef.current?.abort();
       selectAllAbortRef.current?.abort();
       setSelectingAllProducts(false);
+      setBulkSelectionStatus("");
       const controller = new AbortController();
       collectionsAbortRef.current = controller;
 
@@ -1095,6 +1097,18 @@ function Index() {
               </Button>
             )}
           </div>
+          <div className="collection-selection-toolbar">
+            <span>{selectedCollectionHandles.size} selected</span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={toggleVisibleCollections}
+              disabled={filteredCollections.length === 0}
+            >
+              {allVisibleCollectionsSelected ? "Clear all" : "Select all"}
+            </Button>
+          </div>
           <div className="collection-list" aria-label="Collections">
             {loadingCollections && collections.length === 0 ? (
               <div className="sidebar-loading">
@@ -1104,30 +1118,43 @@ function Index() {
               <div className="sidebar-empty">No matching collections</div>
             ) : (
               filteredCollections.map((collection, index) => (
-                <button
-                  type="button"
+                <div
                   key={collection.id}
                   className={`collection-row ${activeCollection?.id === collection.id ? "is-active" : ""}`}
-                  onClick={() => void openCollection(collection, store)}
                 >
-                  <span className="collection-thumbnail" aria-hidden="true">
-                    {collection.image?.src ? (
-                      <img
-                        src={getHighResolutionImageUrl(collection.image.src, store)}
-                        alt=""
-                        loading="lazy"
-                      />
-                    ) : (
-                      <Gem />
-                    )}
-                  </span>
-                  <span className="collection-index">{String(index + 1).padStart(2, "0")}</span>
-                  <span className="collection-copy">
-                    <span className="collection-title">{collection.title}</span>
-                    <span className="collection-count">{collection.products_count} products</span>
-                  </span>
-                  {activeCollection?.id === collection.id && <ArrowRight className="row-arrow" />}
-                </button>
+                  <label className="collection-select">
+                    <input
+                      type="checkbox"
+                      aria-label={`Select collection ${collection.title}`}
+                      checked={selectedCollectionHandles.has(collection.handle)}
+                      onChange={(event) => toggleCollection(collection.handle, event.target.checked)}
+                    />
+                  </label>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    className="collection-row-main"
+                    onClick={() => void openCollection(collection, store)}
+                  >
+                    <span className="collection-thumbnail" aria-hidden="true">
+                      {collection.image?.src ? (
+                        <img
+                          src={getHighResolutionImageUrl(collection.image.src, store)}
+                          alt=""
+                          loading="lazy"
+                        />
+                      ) : (
+                        <Gem />
+                      )}
+                    </span>
+                    <span className="collection-index">{String(index + 1).padStart(2, "0")}</span>
+                    <span className="collection-copy">
+                      <span className="collection-title">{collection.title}</span>
+                      <span className="collection-count">{collection.products_count} products</span>
+                    </span>
+                    {activeCollection?.id === collection.id && <ArrowRight className="row-arrow" />}
+                  </Button>
+                </div>
               ))
             )}
           </div>
@@ -1204,7 +1231,6 @@ function Index() {
                     productsAbortRef.current?.abort();
                     setActiveCollection(null);
                     setProducts([]);
-                    setSelected(new Set());
                   }}
                 >
                   <ArrowLeft /> Collections
@@ -1304,7 +1330,7 @@ function Index() {
               ) : (
                 <div className="product-grid">
                   {filteredProducts.map((product, index) => {
-                    const checked = selected.has(product.handle);
+                    const checked = selectedProductHandles.has(product.handle);
                     const photo = product.images?.[0]?.src;
                     return (
                       <article
@@ -1314,7 +1340,7 @@ function Index() {
                         <button
                           type="button"
                           className="product-image-button"
-                          onClick={() => toggleProduct(product.handle)}
+                          onClick={() => toggleProduct(product)}
                           aria-label={`${checked ? "Deselect" : "Select"} ${product.title}`}
                         >
                           {photo ? (
@@ -1349,16 +1375,13 @@ function Index() {
               )}
 
               {hasMore && !productSearch && (
-                <div className="load-more-row">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() => void loadMore()}
-                    disabled={loadingProducts}
-                  >
-                    {loadingProducts ? <LoaderCircle className="animate-spin" /> : <ChevronDown />}
-                    {loadingProducts ? "Loading…" : "Load more products"}
-                  </Button>
+                <div ref={productsLoadSentinelRef} className="products-load-sentinel" aria-live="polite">
+                  {loadingProducts && (
+                    <>
+                      <LoaderCircle className="animate-spin" aria-hidden="true" />
+                      <span>Loading more products…</span>
+                    </>
+                  )}
                 </div>
               )}
               {!hasMore && products.length > 0 && (
@@ -1401,15 +1424,20 @@ function Index() {
         </section>
       </main>
 
-      {selectedProducts.length > 0 && activeCollection && (
+      {selectedProductsCount > 0 && (
         <div className="download-dock">
           <div className="dock-selection">
             <span className="dock-check">
               <Check aria-hidden="true" />
             </span>
-            <strong>{selectedProducts.length}</strong> product
-            {selectedProducts.length === 1 ? "" : "s"} selected
+            <strong>{selectedProductsCount}</strong> product
+            {selectedProductsCount === 1 ? "" : "s"} selected
           </div>
+          {bulkSelectionStatus && (
+            <span className="bulk-selection-status" role="status">
+              {bulkSelectionStatus}
+            </span>
+          )}
           {exporting && (
             <div className="export-progress" role="status" aria-live="polite">
               <LoaderCircle className="animate-spin" />
@@ -1421,6 +1449,16 @@ function Index() {
             </div>
           )}
           <div className="dock-actions">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void selectAllProductsFromCollections()}
+              disabled={exporting || selectingAllProducts || productSelectionTargets.length === 0}
+            >
+              {selectingAllProducts ? <LoaderCircle className="animate-spin" /> : <CheckCheck />}
+              {selectingAllProducts ? "Selecting…" : "Select all products"}
+            </Button>
             <CleanExportControl
               options={cleanOptions}
               onChange={setCleanOptions}
@@ -1435,7 +1473,7 @@ function Index() {
                 type="button"
                 variant="ghost"
                 size="sm"
-                onClick={() => setSelected(new Set())}
+                onClick={() => setSelectedProductsByCollection(new Map())}
               >
                 Clear
               </Button>
@@ -1465,7 +1503,8 @@ function Index() {
         </div>
       )}
 
-      {selectedProducts.length === 0 && activeCollection && products.length > 0 && (
+      {selectedProductsCount === 0 &&
+        ((activeCollection && products.length > 0) || selectedCollections.length > 0) && (
         <div className="download-nudge">
           {exporting ? (
             <div className="export-progress" role="status" aria-live="polite">
@@ -1488,7 +1527,22 @@ function Index() {
               <Video aria-hidden="true" /> Product photos and available HD video
             </span>
           )}
+          {bulkSelectionStatus && (
+            <span className="bulk-selection-status" role="status">
+              {bulkSelectionStatus}
+            </span>
+          )}
           <div className="dock-actions">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void selectAllProductsFromCollections()}
+              disabled={exporting || selectingAllProducts || productSelectionTargets.length === 0}
+            >
+              {selectingAllProducts ? <LoaderCircle className="animate-spin" /> : <CheckCheck />}
+              {selectingAllProducts ? "Selecting…" : "Select all products"}
+            </Button>
             <CleanExportControl
               options={cleanOptions}
               onChange={setCleanOptions}
@@ -1499,6 +1553,7 @@ function Index() {
                 <X /> Cancel
               </Button>
             )}
+            {activeCollection && (
             <Button
               type="button"
               variant="outline"
@@ -1510,6 +1565,7 @@ function Index() {
               {exporting ? <LoaderCircle className="animate-spin" /> : <ArrowDownToLine />} Download
               collection
             </Button>
+            )}
           </div>
         </div>
       )}
