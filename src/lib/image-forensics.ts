@@ -904,6 +904,30 @@ export function extractTiffExifEntries(
   return entries;
 }
 
+function extractCarvedBinaryStrings(
+  slice: Uint8Array,
+  sourceLabel: string,
+): Array<{ key: string; value: string; category: string }> {
+  if (slice.length < 6) return [];
+  const text = new TextDecoder("latin1").decode(slice.subarray(0, Math.min(slice.length, 32_768)));
+  const matches = text.match(/[\x20-\x7E]{6,}/g) ?? [];
+  const interesting = matches
+    .filter((m) =>
+      /prompt|model|seed|sampler|steps|cfg|openai|dall-e|chatgpt|gemini|imagen|midjourney|firefly|flux|comfy|stable|adobe|photoshop|lightroom|canva|figma|c2pa|http|20[0-3]\d[-/:]\d{2}|creator|copyright|json/i.test(
+        m,
+      ),
+    )
+    .slice(0, 4);
+  if (interesting.length === 0) return [];
+  return [
+    {
+      key: `Carved Binary Clue (${sourceLabel})`,
+      value: interesting.join(" | ").slice(0, 320),
+      category: "Embedded Text",
+    },
+  ];
+}
+
 export function extractContainerDetails(bytes: Uint8Array, format: string): ContainerDetails {
   let dpi = "Not specified";
   let bitDepth = "Standard";
@@ -1120,11 +1144,18 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
           payload.subarray(0, Math.min(32, payload.length)),
         );
         if (/jumb|c2pa/i.test(sig)) hasC2paBox = true;
+      } else if ((marker >= 0xe3 && marker <= 0xea) || marker === 0xef) {
+        textEntries.push(...extractCarvedBinaryStrings(payload, `APP${marker - 0xe0}`));
       } else if (marker === 0xda) {
         const scanStart = offset + segmentLength;
         for (let i = scanStart; i + 1 < bytes.length; i += 1) {
           if (bytes[i] === 0xff && bytes[i + 1] === 0xd9) {
             trailingBytes = Math.max(0, bytes.length - (i + 2));
+            if (trailingBytes > 0) {
+              textEntries.push(
+                ...extractCarvedBinaryStrings(bytes.subarray(i + 2), "Post-EOF Trailer"),
+              );
+            }
             break;
           }
         }
@@ -1280,6 +1311,11 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
         });
       } else if (type === "IEND") {
         trailingBytes = Math.max(0, bytes.length - (offset + 12 + length));
+        if (trailingBytes > 0) {
+          textEntries.push(
+            ...extractCarvedBinaryStrings(bytes.subarray(offset + 12 + length), "PNG Post-IEND"),
+          );
+        }
         break;
       }
       offset += length + 12;
@@ -2041,15 +2077,77 @@ async function readBlobBytes(file: Blob): Promise<Uint8Array<ArrayBuffer>> {
   });
 }
 
+export type HttpMediaProvenance = {
+  lastModified?: string;
+  server?: string;
+  cdn?: string;
+  etag?: string;
+  unwrappedFrom?: string;
+};
+
 export type AnalyzeImageSource = {
   sourceLabel?: string;
   sourceUrl?: string;
+  httpProvenance?: HttpMediaProvenance;
 };
+
+function unwrapCdnImageUrl(originalUrl: URL): { target: URL; unwrappedFrom?: string } {
+  const clone = new URL(originalUrl.toString());
+  // 1. Shopify CDN resize/format parameters
+  if (clone.hostname.includes("shopify") || clone.pathname.includes("/cdn/shop/")) {
+    const before = clone.toString();
+    clone.searchParams.delete("format");
+    clone.searchParams.delete("width");
+    clone.searchParams.delete("height");
+    clone.searchParams.delete("crop");
+    clone.pathname = clone.pathname.replace(
+      /_(?:pico|icon|thumb|small|compact|medium|large|grande|1024x1024|2048x2048|master)(?=\.(?:jpe?g|png|webp|gif)(?:\?|$))/i,
+      "",
+    );
+    return {
+      target: clone,
+      ...(clone.toString() !== before ? { unwrappedFrom: originalUrl.hostname } : {}),
+    };
+  }
+  // 2. Next.js / Vercel Image Optimization (/_next/image?url=...)
+  if (clone.pathname === "/_next/image" && clone.searchParams.get("url")) {
+    const inner = clone.searchParams.get("url") ?? "";
+    try {
+      const innerUrl = new URL(inner, originalUrl.origin);
+      if (innerUrl.protocol === "https:") {
+        return { target: innerUrl, unwrappedFrom: "Next.js Image Proxy" };
+      }
+    } catch {
+      // Keep original URL if invalid inner parameter.
+    }
+  }
+  // 3. Cloudflare Image Resizing (/cdn-cgi/image/<opts>/<src>)
+  const cfMatch = clone.pathname.match(/^\/cdn-cgi\/image\/[^/]+\/(.+)$/);
+  if (cfMatch?.[1]) {
+    try {
+      const innerUrl = cfMatch[1].startsWith("https://")
+        ? new URL(cfMatch[1])
+        : new URL(`/${cfMatch[1].replace(/^\/+/, "")}`, originalUrl.origin);
+      if (innerUrl.protocol === "https:") {
+        return { target: innerUrl, unwrappedFrom: "Cloudflare Image Resize" };
+      }
+    } catch {
+      // Keep original URL on parse failure.
+    }
+  }
+  return { target: clone };
+}
 
 export async function fetchImageForInspection(
   rawUrl: string,
   signal?: AbortSignal,
-): Promise<{ blob: Blob; filename: string; resolvedUrl: string; fetchedViaProxy: boolean }> {
+): Promise<{
+  blob: Blob;
+  filename: string;
+  resolvedUrl: string;
+  fetchedViaProxy: boolean;
+  httpProvenance?: HttpMediaProvenance;
+}> {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
     throw new Error("Enter an image URL to fetch its details.");
@@ -2060,65 +2158,89 @@ export async function fetchImageForInspection(
       ? trimmed
       : `https://${trimmed}`;
 
-  let parsed: URL;
+  let originalParsed: URL;
   try {
-    parsed = new URL(normalized);
+    originalParsed = new URL(normalized);
   } catch {
     throw new Error("Enter a valid public HTTPS image URL.");
   }
-  if (parsed.protocol !== "https:") {
+  if (originalParsed.protocol !== "https:") {
     throw new Error("Only public HTTPS image or video URLs can be fetched.");
   }
 
-  // Unwrap Shopify CDN resize/format parameters so forensics inspects untouched source bytes.
-  if (parsed.hostname.includes("shopify") || parsed.pathname.includes("/cdn/shop/")) {
-    parsed.searchParams.delete("format");
-    parsed.searchParams.delete("width");
-    parsed.searchParams.delete("height");
-    parsed.searchParams.delete("crop");
-    parsed.pathname = parsed.pathname.replace(
-      /_(?:pico|icon|thumb|small|compact|medium|large|grande|1024x1024|2048x2048|master)(?=\.(?:jpe?g|png|webp|gif)(?:\?|$))/i,
-      "",
-    );
-  }
+  const unwrapped = unwrapCdnImageUrl(originalParsed);
+  let parsed = unwrapped.target;
 
-  let response: Response | null = null;
-  let fetchedViaProxy = false;
-
-  try {
-    const direct = await fetch(parsed.toString(), {
-      ...(signal ? { signal } : {}),
-      headers: {
-        Accept: "image/jpeg,image/png,image/heic,image/tiff,video/mp4,video/quicktime,*/*;q=0.5",
-      },
-    });
-    if (direct.ok) response = direct;
-  } catch (cause) {
-    if (signal?.aborted || (cause instanceof Error && cause.name === "AbortError")) {
-      throw cause;
-    }
-  }
-
-  if (!response) {
-    fetchedViaProxy = true;
-    const proxied = await fetch(
-      `/api/media?url=${encodeURIComponent(parsed.toString())}`,
-      signal ? { signal } : undefined,
-    );
-    if (!proxied.ok) {
-      let message = `Could not fetch image (${proxied.status}).`;
-      try {
-        const payload = (await proxied.json()) as { error?: unknown };
-        if (typeof payload.error === "string" && payload.error.trim()) {
-          message = payload.error;
-        }
-      } catch {
-        // Keep status message when proxy response is not JSON.
+  const tryFetchTarget = async (urlObj: URL) => {
+    let res: Response | null = null;
+    let viaProxy = false;
+    try {
+      const direct = await fetch(urlObj.toString(), {
+        ...(signal ? { signal } : {}),
+        headers: {
+          Accept: "image/jpeg,image/png,image/heic,image/tiff,video/mp4,video/quicktime,*/*;q=0.5",
+        },
+      });
+      if (direct.ok) res = direct;
+    } catch (cause) {
+      if (signal?.aborted || (cause instanceof Error && cause.name === "AbortError")) {
+        throw cause;
       }
-      throw new Error(message);
     }
-    response = proxied;
+    if (!res) {
+      viaProxy = true;
+      const proxied = await fetch(
+        `/api/media?url=${encodeURIComponent(urlObj.toString())}`,
+        signal ? { signal } : undefined,
+      );
+      if (proxied.ok) res = proxied;
+      else return { res: proxied, viaProxy };
+    }
+    return { res, viaProxy };
+  };
+
+  let attempt = await tryFetchTarget(parsed);
+  if (!attempt.res.ok && parsed.toString() !== originalParsed.toString()) {
+    // Fall back cleanly if the CDN blocks direct origin access to the unwrapped asset
+    parsed = originalParsed;
+    attempt = await tryFetchTarget(parsed);
   }
+
+  const response = attempt.res;
+  const fetchedViaProxy = attempt.viaProxy;
+  if (!response.ok) {
+    let message = `Could not fetch image (${response.status}).`;
+    try {
+      const payload = (await response.json()) as { error?: unknown };
+      if (typeof payload.error === "string" && payload.error.trim()) {
+        message = payload.error;
+      }
+    } catch {
+      // Keep status message when proxy response is not JSON.
+    }
+    throw new Error(message);
+  }
+
+  const lastModified =
+    response.headers.get("x-media-last-modified") ??
+    response.headers.get("last-modified") ??
+    undefined;
+  const server =
+    response.headers.get("x-media-server") ?? response.headers.get("server") ?? undefined;
+  const cdn = response.headers.get("x-media-cdn") ?? response.headers.get("via") ?? undefined;
+  const etag = response.headers.get("x-media-etag") ?? response.headers.get("etag") ?? undefined;
+  const httpProvenance: HttpMediaProvenance | undefined =
+    lastModified || server || cdn || etag || unwrapped.unwrappedFrom
+      ? {
+          ...(lastModified ? { lastModified } : {}),
+          ...(server ? { server } : {}),
+          ...(cdn ? { cdn } : {}),
+          ...(etag ? { etag } : {}),
+          ...(unwrapped.unwrappedFrom && parsed.toString() !== originalParsed.toString()
+            ? { unwrappedFrom: unwrapped.unwrappedFrom }
+            : {}),
+        }
+      : undefined;
 
   const contentType = (response.headers.get("content-type") ?? "").split(";")[0]?.trim() ?? "";
   const buffer = await response.arrayBuffer();
@@ -2147,6 +2269,7 @@ export async function fetchImageForInspection(
     filename,
     resolvedUrl: parsed.toString(),
     fetchedViaProxy,
+    ...(httpProvenance ? { httpProvenance } : {}),
   };
 }
 
@@ -2357,6 +2480,45 @@ export async function analyzeImage(
           step: xmpForensics.historyTimeline.length + 1,
         });
       }
+    }
+  }
+
+  if (source?.httpProvenance) {
+    const hp = source.httpProvenance;
+    if (hp.lastModified) {
+      containerDetails.textEntries.push({
+        key: "HTTP Origin Last-Modified",
+        value: hp.lastModified,
+        category: "Dates & times",
+      });
+    }
+    if (hp.server) {
+      containerDetails.textEntries.push({
+        key: "HTTP Origin Server",
+        value: hp.server,
+        category: "Device & editing",
+      });
+    }
+    if (hp.cdn) {
+      containerDetails.textEntries.push({
+        key: "HTTP Edge / CDN",
+        value: hp.cdn,
+        category: "Container",
+      });
+    }
+    if (hp.etag) {
+      containerDetails.textEntries.push({
+        key: "HTTP Origin ETag",
+        value: hp.etag,
+        category: "Container",
+      });
+    }
+    if (hp.unwrappedFrom) {
+      containerDetails.textEntries.push({
+        key: "CDN Transform Unwrapped",
+        value: `Bypassed ${hp.unwrappedFrom} to fetch origin asset`,
+        category: "Container",
+      });
     }
   }
 
@@ -2614,6 +2776,14 @@ export async function analyzeImage(
         {
           label: "Dynamic range & clipping",
           value: `${signalForensics.dynamicRange} · Dark ${signalForensics.clippedShadowPercent}% / Bright ${signalForensics.clippedHighlightPercent}%`,
+        },
+        {
+          label: "Smooth / grainless area",
+          value: `${signalForensics.flatSmoothBlockPercent}% low-noise regions`,
+        },
+        {
+          label: "Dimension geometry",
+          value: signalForensics.dimensionGeometryHint,
         },
       );
     } else if (hasDimensions && file.size > 0) {

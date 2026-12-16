@@ -34,6 +34,7 @@ import {
   fetchImageForInspection,
   formatBytes,
   metadataFreeFilename,
+  type HttpMediaProvenance,
   type ImageAuditReport,
   type ImageOutputFormat,
 } from "@/lib/image-forensics";
@@ -61,6 +62,7 @@ type InspectedImage = {
   previewUrl: string;
   sourceLabel: string;
   sourceUrl?: string;
+  httpProvenance?: HttpMediaProvenance;
   report?: ImageAuditReport;
   error?: string;
   cleanError?: string;
@@ -255,6 +257,7 @@ export function ImageInspector({
         lastModified?: number;
         sourceLabel: string;
         sourceUrl?: string;
+        httpProvenance?: HttpMediaProvenance;
       }>,
     ) => {
       if (items.length === 0) return;
@@ -267,6 +270,7 @@ export function ImageInspector({
         previewUrl: URL.createObjectURL(item.blob),
         sourceLabel: item.sourceLabel,
         ...(item.sourceUrl ? { sourceUrl: item.sourceUrl } : {}),
+        ...(item.httpProvenance ? { httpProvenance: item.httpProvenance } : {}),
       }));
 
       batch.forEach((entry) => activeIdsRef.current.add(entry.id));
@@ -280,6 +284,7 @@ export function ImageInspector({
             const report = await analyzeImage(entry.file, entry.filename, entry.lastModified, {
               sourceLabel: entry.sourceLabel,
               ...(entry.sourceUrl ? { sourceUrl: entry.sourceUrl } : {}),
+              ...(entry.httpProvenance ? { httpProvenance: entry.httpProvenance } : {}),
             });
             if (!mountedRef.current || !activeIdsRef.current.has(entry.id)) {
               if (report.thumbnail) URL.revokeObjectURL(report.thumbnail);
@@ -356,6 +361,7 @@ export function ImageInspector({
             filename: overrideName?.trim() || fetched.filename,
             sourceLabel: fetched.fetchedViaProxy ? "Fetched URL (via proxy)" : "Fetched URL",
             sourceUrl: fetched.resolvedUrl,
+            ...(fetched.httpProvenance ? { httpProvenance: fetched.httpProvenance } : {}),
           },
         ]);
       } catch (cause) {
@@ -1466,6 +1472,14 @@ export function ImageInspector({
                             <div>
                               <span>Dynamic Range</span>
                               <strong>{report.signalForensics.dynamicRange}</strong>
+                            </div>
+                            <div>
+                              <span>Smooth Area</span>
+                              <strong>{report.signalForensics.flatSmoothBlockPercent}% flat</strong>
+                            </div>
+                            <div>
+                              <span>Canvas Geometry</span>
+                              <strong>{report.signalForensics.dimensionGeometryHint}</strong>
                             </div>
                           </div>
                           {(report.signalForensics.elaHeatmapUrl ||

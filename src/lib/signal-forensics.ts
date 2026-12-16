@@ -10,6 +10,8 @@ export type SignalForensicsResult = {
   noiseFloorSigma: number;
   edgeSharpness: number;
   lsbEntropyBits: number;
+  flatSmoothBlockPercent: number;
+  dimensionGeometryHint: string;
   dynamicRange: string;
   clippedShadowPercent: number;
   clippedHighlightPercent: number;
@@ -168,6 +170,7 @@ export function computeSignalMetricsFromRgba(
   // 3x3 Laplacian noise residual + edge sharpness + 8x8 block-boundary gradient ratio
   let noiseAccum = 0;
   let noiseSamples = 0;
+  let smoothNoiseSamples = 0;
   let edgeAccum = 0;
   let edgeSamples = 0;
   let boundaryGrad = 0;
@@ -211,9 +214,25 @@ export function computeSignalMetricsFromRgba(
         const lap = Math.abs(4 * c - up - down - left - right) / 6;
         noiseAccum += lap;
         noiseSamples += 1;
+        if (lap < 0.55) smoothNoiseSamples += 1;
       }
     }
   }
+
+  const flatSmoothBlockPercent =
+    noiseSamples > 0 ? Number(((smoothNoiseSamples / noiseSamples) * 100).toFixed(1)) : 0;
+  const origW = options?.originalWidth ?? width;
+  const origH = options?.originalHeight ?? height;
+  const genAxis = [512, 768, 896, 1024, 1152, 1280, 1344, 1408, 1536, 1792, 2048];
+  const hasGenWidthOrHeight = genAxis.includes(origW) || genAxis.includes(origH);
+  const dimensionGeometryHint =
+    genAxis.includes(origW) && genAxis.includes(origH)
+      ? `Matches standard generative AI canvas grid (${origW} × ${origH} px)`
+      : hasGenWidthOrHeight
+        ? `Matches generative AI base axis (${origW} × ${origH} px; 64px/128px diffusion grid)`
+        : origW >= 3000 && origH >= 2000
+          ? `Full camera/sensor resolution (${origW} × ${origH} px)`
+          : `Standard web/resized dimensions (${origW} × ${origH} px)`;
 
   const noiseFloorSigma = noiseSamples > 0 ? noiseAccum / noiseSamples : 0;
   const edgeSharpness = edgeSamples > 0 ? edgeAccum / edgeSamples : 0;
@@ -263,6 +282,8 @@ export function computeSignalMetricsFromRgba(
     noiseFloorSigma: Number(noiseFloorSigma.toFixed(2)),
     edgeSharpness: Number(edgeSharpness.toFixed(2)),
     lsbEntropyBits: Number(lsbEntropyBits.toFixed(4)),
+    flatSmoothBlockPercent,
+    dimensionGeometryHint,
     dynamicRange: `${Math.round(minLum)}–${Math.round(maxLum)} / 255`,
     clippedShadowPercent: Number(((clippedDark / totalPixels) * 100).toFixed(2)),
     clippedHighlightPercent: Number(((clippedBright / totalPixels) * 100).toFixed(2)),

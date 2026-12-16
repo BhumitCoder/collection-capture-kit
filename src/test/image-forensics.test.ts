@@ -619,16 +619,73 @@ describe("image file inspection helpers", () => {
     }
 
     const sig = computeSignalMetricsFromRgba(rgba, w, h, {
-      rawBytesSize: 512,
+      rawBytesSize: 131_072,
+      originalWidth: 1024,
+      originalHeight: 1024,
       recompressedRgba: recomp,
     });
     expect(sig.jpegBlockGridRatio).toBeGreaterThan(1.5);
     expect(sig.elaMeanDelta).toBeGreaterThan(0);
     expect(sig.lsbEntropyBits).toBeGreaterThan(0.9);
-    expect(sig.bitsPerPixel).toBe("16.00 bpp");
+    expect(sig.bitsPerPixel).toBe("1.00 bpp");
+    expect(sig.dimensionGeometryHint).toContain("1024 × 1024 px");
+    expect(sig.flatSmoothBlockPercent).toBeGreaterThan(0);
 
     const dqt = computeDqtFingerprint(new Uint8Array(64).fill(16));
     expect(dqt.lumaSum).toBe(1024);
     expect(dqt.checksum).toHaveLength(8);
+  });
+
+  it("unwraps Next.js /_next/image CDN proxy, captures HTTP origin provenance & carves post-EOF JPEG strings", async () => {
+    const enc = new TextEncoder();
+    const trailer = enc.encode('{"model":"gpt-image-1","prompt":"luxury ring"}');
+    const tinyJpgWithTrailer = new Uint8Array([
+      0xff,
+      0xd8,
+      0xff,
+      0xda,
+      0x00,
+      0x04,
+      0x00,
+      0x00,
+      0xff,
+      0xd9,
+      ...trailer,
+    ]);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const urlStr = typeof input === "string" ? input : input.toString();
+        expect(urlStr).toBe("https://example.com/uploads/ring.jpg");
+        return new Response(tinyJpgWithTrailer, {
+          status: 200,
+          headers: {
+            "content-type": "image/jpeg",
+            "last-modified": "Tue, 16 Dec 2026 10:00:00 GMT",
+            server: "Cloudflare",
+          },
+        });
+      }),
+    );
+
+    const fetched = await fetchImageForInspection(
+      "https://example.com/_next/image?url=%2Fuploads%2Fring.jpg&w=1080&q=75",
+    );
+    expect(fetched.resolvedUrl).toBe("https://example.com/uploads/ring.jpg");
+    expect(fetched.httpProvenance?.unwrappedFrom).toBe("Next.js Image Proxy");
+    expect(fetched.httpProvenance?.lastModified).toBe("Tue, 16 Dec 2026 10:00:00 GMT");
+
+    const report = await analyzeImage(fetched.blob, fetched.filename, undefined, {
+      sourceUrl: fetched.resolvedUrl,
+      ...(fetched.httpProvenance ? { httpProvenance: fetched.httpProvenance } : {}),
+    });
+    expect(report.allTags.some((t) => t.key === "HTTP Origin Last-Modified")).toBe(true);
+    expect(report.allTags.some((t) => t.key === "CDN Transform Unwrapped")).toBe(true);
+    expect(
+      report.allTags.some(
+        (t) => t.key.includes("Carved Binary Clue") && t.value.includes("gpt-image-1"),
+      ),
+    ).toBe(true);
   });
 });

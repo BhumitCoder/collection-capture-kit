@@ -54,6 +54,25 @@ export const Route = createFileRoute("/api/media")({
           if (contentLength) {
             headers.set("Content-Length", contentLength);
           }
+          const lastModified = upstream.headers.get("last-modified");
+          if (lastModified) {
+            headers.set("X-Media-Last-Modified", lastModified);
+          }
+          const serverHdr = upstream.headers.get("server");
+          if (serverHdr) {
+            headers.set("X-Media-Server", serverHdr);
+          }
+          const cdnHdr =
+            upstream.headers.get("x-served-by") ??
+            upstream.headers.get("via") ??
+            upstream.headers.get("x-cache");
+          if (cdnHdr) {
+            headers.set("X-Media-CDN", cdnHdr);
+          }
+          const etagHdr = upstream.headers.get("etag");
+          if (etagHdr) {
+            headers.set("X-Media-ETag", etagHdr);
+          }
 
           return new Response(upstream.body, {
             status: 200,

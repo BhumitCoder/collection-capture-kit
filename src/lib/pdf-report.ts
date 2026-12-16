@@ -389,6 +389,8 @@ function appendReportPages(
           "Dynamic Range & Clipping",
           `${sf.dynamicRange} | Dark ${sf.clippedShadowPercent}% / Bright ${sf.clippedHighlightPercent}%`,
         ],
+        ["Smooth / Grainless Area", `${sf.flatSmoothBlockPercent}% low-noise regions`],
+        ["Dimension Geometry", sf.dimensionGeometryHint],
       ];
       for (const [k, v] of sigRows) {
         ensureSpace(14);
