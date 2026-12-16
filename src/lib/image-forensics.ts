@@ -1,4 +1,9 @@
 import {
+  extractC2paJumbfBytes,
+  parseC2paManifest,
+  type C2paForensicsResult,
+} from "@/lib/c2pa-forensics";
+import {
   analyzeVideoFile,
   detectVideoFormat,
   stripVideoContainerMetadata,
@@ -177,9 +182,11 @@ export function extractImageStructure(
           ? " · EXIF"
           : name === "iCCP"
             ? " · ICC profile"
-            : name === "iTXt" || name === "tEXt" || name === "zTXt"
-              ? " · Text metadata"
-              : "";
+            : name === "caBX" || name === "c2pa"
+              ? " · C2PA / JUMBF Content Credentials"
+              : name === "iTXt" || name === "tEXt" || name === "zTXt"
+                ? " · Text metadata"
+                : "";
       chunks.push({ name: `${name}${labelSuffix}`, size: length });
       offset += length + 12;
       if (name === "IEND") break;
@@ -261,21 +268,76 @@ export type XmpForensics = {
   historyTimeline: ImageHistoryEvent[];
 };
 
+function extractReassembledXmpText(bytes: Uint8Array): string {
+  // Reassemble standard JPEG APP1 XMP + ExtendedXMP chunks so long >65KB Photoshop histories never tear mid-tag.
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    const stdChunks: string[] = [];
+    const extChunks: Array<{ offset: number; chunk: Uint8Array }> = [];
+    let offset = 2;
+    while (offset + 1 < bytes.length) {
+      while (offset < bytes.length && bytes[offset] !== 0xff) offset += 1;
+      while (offset < bytes.length && bytes[offset] === 0xff) offset += 1;
+      const marker = bytes[offset];
+      if (marker === undefined || marker === 0xd9 || marker === 0xda) break;
+      offset += 1;
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      if (offset + 2 > bytes.length) break;
+      const segLen = ((bytes[offset] ?? 0) << 8) | (bytes[offset + 1] ?? 0);
+      if (segLen < 2 || offset + segLen > bytes.length) break;
+
+      if (marker === 0xe1 && segLen > 32) {
+        const payload = bytes.subarray(offset + 2, offset + segLen);
+        const head36 = new TextDecoder("latin1").decode(
+          payload.subarray(0, Math.min(36, payload.length)),
+        );
+        if (head36.startsWith("http://ns.adobe.com/xap/1.0/\0")) {
+          stdChunks.push(new TextDecoder("utf-8", { fatal: false }).decode(payload.subarray(29)));
+        } else if (
+          head36.startsWith("http://ns.adobe.com/xmp/extension/\0") &&
+          payload.length > 75
+        ) {
+          // 35-byte header + 32-byte GUID + 4-byte fullLen + 4-byte chunkOffset = 75 bytes
+          const chunkOffset = readUint32BE(payload, 71);
+          extChunks.push({ offset: chunkOffset, chunk: payload.subarray(75) });
+        }
+      }
+      offset += segLen;
+    }
+
+    if (extChunks.length > 0) {
+      extChunks.sort((a, b) => a.offset - b.offset);
+      const totalExt = extChunks.reduce((sum, c) => sum + c.chunk.byteLength, 0);
+      const merged = new Uint8Array(totalExt);
+      let pos = 0;
+      for (const part of extChunks) {
+        merged.set(part.chunk, pos);
+        pos += part.chunk.byteLength;
+      }
+      stdChunks.push(new TextDecoder("utf-8", { fatal: false }).decode(merged));
+    }
+
+    if (stdChunks.length > 0) {
+      return stdChunks.join("\n");
+    }
+  }
+
+  return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+}
+
 export function extractXmpForensics(bytes: Uint8Array): XmpForensics {
   const fields: Array<{ key: string; value: string }> = [];
   const historyTimeline: ImageHistoryEvent[] = [];
 
   if (bytes.length === 0) return { fields, historyTimeline };
-  // Concatenate all embedded XMP / ExtendedXMP packets in the container.
-  const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+  const text = extractReassembledXmpText(bytes);
   const packetMatches = [...text.matchAll(/<rdf:RDF\b[^>]*>[\s\S]*?<\/rdf:RDF>/gi)];
   const fallbackMatch =
     packetMatches.length === 0 ? text.match(/<(?:x:xmpmeta|rdf:RDF)\b[\s\S]{0,256000}/i) : null;
   const xmp =
     packetMatches.length > 0
       ? packetMatches.map((m) => m[0]).join("\n")
-      : (fallbackMatch?.[0] ?? "");
-  if (!xmp) {
+      : (fallbackMatch?.[0] ?? text);
+  if (!/<(?:x:xmpmeta|rdf:RDF|stEvt:|xmpMM:|xmp:|photoshop:|dc:|crs:)/i.test(xmp)) {
     return { fields, historyTimeline };
   }
 
@@ -375,18 +437,25 @@ export function extractXmpForensics(bytes: Uint8Array): XmpForensics {
     while ((match = liPattern.exec(historyMatch[1])) !== null) {
       const attrs = match[1] ?? "";
       const body = match[2] ?? "";
+      const combinedAttrSource = `${attrs} ${body}`;
       const action =
-        readXmlAttribute(attrs, "stEvt:action") ?? readXmlElementText(body, "stEvt:action");
-      const when = readXmlAttribute(attrs, "stEvt:when") ?? readXmlElementText(body, "stEvt:when");
+        readXmlAttribute(combinedAttrSource, "stEvt:action") ??
+        readXmlElementText(body, "stEvt:action");
+      const when =
+        readXmlAttribute(combinedAttrSource, "stEvt:when") ??
+        readXmlElementText(body, "stEvt:when");
       const software =
-        readXmlAttribute(attrs, "stEvt:softwareAgent") ??
+        readXmlAttribute(combinedAttrSource, "stEvt:softwareAgent") ??
         readXmlElementText(body, "stEvt:softwareAgent");
       const changed =
-        readXmlAttribute(attrs, "stEvt:changed") ?? readXmlElementText(body, "stEvt:changed");
+        readXmlAttribute(combinedAttrSource, "stEvt:changed") ??
+        readXmlElementText(body, "stEvt:changed");
       const parameters =
-        readXmlAttribute(attrs, "stEvt:parameters") ?? readXmlElementText(body, "stEvt:parameters");
+        readXmlAttribute(combinedAttrSource, "stEvt:parameters") ??
+        readXmlElementText(body, "stEvt:parameters");
       const instanceId =
-        readXmlAttribute(attrs, "stEvt:instanceID") ?? readXmlElementText(body, "stEvt:instanceID");
+        readXmlAttribute(combinedAttrSource, "stEvt:instanceID") ??
+        readXmlElementText(body, "stEvt:instanceID");
 
       if (action || when || software || changed || parameters) {
         const detailParts = [
@@ -937,7 +1006,7 @@ function makeSections(
       title: "Device & editing",
       note: "Device, software, creator and export tags, if retained",
       values: has(
-        /software|firmware|hostcomputer|processing|creator|artist|credit|source|copyright|rights|derived|document.?id|instance.?id/i,
+        /software|firmware|hostcomputer|processing|creator|artist|credit|source|copyright|rights|derived|document.?id|instance.?id|claim.?generator/i,
       ),
     },
     {
@@ -997,13 +1066,13 @@ function makeSections(
     },
     {
       title: "AI & C2PA indicators",
-      note: "Searches XMP, PNG text prompts, and JUMBF/C2PA boxes",
+      note: "Searches XMP, PNG text prompts, and JUMBF/C2PA caBX/APP11 manifests",
       values: [
         ...has(
-          /c2pa|jumbf|ai.?generated|trainedalgorithmicmedia|digital.?source|manifest|parameters|prompt|workflow/i,
+          /c2pa|jumbf|ai.?generated|trainedalgorithmicmedia|digital.?source|digital source|claim generator|manifest|parameters|prompt|workflow/i,
         ),
         ...embeddedTextValues.filter((item) =>
-          /prompt|parameters|workflow|negative|seed|sampler|model|midjourney|comfy|stable|dream/i.test(
+          /prompt|parameters|workflow|negative|seed|sampler|model|midjourney|comfy|stable|dream|openai|chatgpt|gpt-4|dall-e|firefly|c2pa/i.test(
             `${item.label} ${item.value}`,
           ),
         ),
@@ -1306,6 +1375,71 @@ export async function fetchImageForInspection(
 
 export const fetchMediaForInspection = fetchImageForInspection;
 
+async function extractCompressedPngTextChunks(
+  bytes: Uint8Array,
+): Promise<Array<{ key: string; value: string; category: string }>> {
+  const results: Array<{ key: string; value: string; category: string }> = [];
+  if (
+    bytes.length < 8 ||
+    String.fromCharCode(...bytes.slice(1, 4)) !== "PNG" ||
+    typeof DecompressionStream === "undefined"
+  ) {
+    return results;
+  }
+
+  const inflateZlib = async (compressed: Uint8Array): Promise<string> => {
+    try {
+      const ds = new DecompressionStream("deflate");
+      const writer = ds.writable.getWriter();
+      await writer.write(new Uint8Array(compressed));
+      await writer.close();
+      const outBuf = await new Response(ds.readable).arrayBuffer();
+      return new TextDecoder("utf-8", { fatal: false }).decode(outBuf).trim();
+    } catch {
+      return "";
+    }
+  };
+
+  let offset = 8;
+  while (offset + 12 <= bytes.length) {
+    const length = readUint32BE(bytes, offset);
+    const type = String.fromCharCode(...bytes.slice(offset + 4, offset + 8));
+    if (offset + 12 + length > bytes.length) break;
+    const payload = bytes.subarray(offset + 8, offset + 8 + length);
+
+    if (type === "zTXt" && payload.length > 2) {
+      const nullIdx = payload.indexOf(0);
+      if (nullIdx > 0 && (payload[nullIdx + 1] ?? 1) === 0) {
+        const key = new TextDecoder("latin1").decode(payload.subarray(0, nullIdx)).trim();
+        const val = await inflateZlib(payload.subarray(nullIdx + 2));
+        if (key && val) {
+          results.push({ key: `PNG zTXt · ${key}`, value: val, category: "Embedded Text" });
+        }
+      }
+    } else if (type === "iTXt" && payload.length > 4) {
+      const nullIdx = payload.indexOf(0);
+      if (nullIdx > 0 && nullIdx + 3 < payload.length && (payload[nullIdx + 1] ?? 0) === 1) {
+        const key = new TextDecoder("utf-8", { fatal: false })
+          .decode(payload.subarray(0, nullIdx))
+          .trim();
+        let pos = nullIdx + 3;
+        const langEnd = payload.indexOf(0, pos);
+        if (langEnd >= 0) pos = langEnd + 1;
+        const transEnd = payload.indexOf(0, pos);
+        if (transEnd >= 0) pos = transEnd + 1;
+        const val = await inflateZlib(payload.subarray(pos));
+        if (key && val) {
+          results.push({ key: `PNG iTXt · ${key}`, value: val, category: "Embedded Text" });
+        }
+      }
+    } else if (type === "IEND") {
+      break;
+    }
+    offset += length + 12;
+  }
+  return results;
+}
+
 export async function analyzeImage(
   file: Blob,
   filename: string,
@@ -1354,6 +1488,72 @@ export async function analyzeImage(
 
   const xmpForensics = extractXmpForensics(bytes);
   const containerDetails = extractContainerDetails(bytes, format);
+
+  if (format === "PNG") {
+    const zChunks = await extractCompressedPngTextChunks(bytes);
+    for (const item of zChunks) {
+      containerDetails.textEntries.push(item);
+      if (/xml:com\.adobe\.xmp|<rdf:RDF/i.test(`${item.key} ${item.value}`)) {
+        const innerXmp = extractXmpForensics(new TextEncoder().encode(item.value));
+        xmpForensics.fields.push(...innerXmp.fields);
+        xmpForensics.historyTimeline.push(...innerXmp.historyTimeline);
+      }
+    }
+  }
+
+  // Merge any XMP History steps parsed by exifr when omitted or formatted as JS objects
+  const rawHistory = metadata?.["History"];
+  if (Array.isArray(rawHistory) && rawHistory.length > xmpForensics.historyTimeline.length) {
+    xmpForensics.historyTimeline.length = 0;
+    rawHistory.forEach((rawItem, idx) => {
+      if (rawItem && typeof rawItem === "object") {
+        const rec = rawItem as Record<string, unknown>;
+        const action = typeof rec["action"] === "string" ? rec["action"] : "modified";
+        const when = typeof rec["when"] === "string" ? rec["when"] : undefined;
+        const software =
+          typeof rec["softwareAgent"] === "string" ? rec["softwareAgent"] : undefined;
+        const changed = typeof rec["changed"] === "string" ? rec["changed"] : undefined;
+        const parameters = typeof rec["parameters"] === "string" ? rec["parameters"] : undefined;
+        const instanceId = typeof rec["instanceID"] === "string" ? rec["instanceID"] : undefined;
+        const detailParts = [
+          changed ? `Changed: ${changed}` : "",
+          parameters ? `Params: ${parameters}` : "",
+          instanceId ? `Instance: ${instanceId}` : "",
+        ].filter(Boolean);
+        xmpForensics.historyTimeline.push({
+          step: idx + 1,
+          action,
+          ...(when ? { when } : {}),
+          ...(software ? { software } : {}),
+          ...(detailParts.length > 0 ? { details: detailParts.join(" · ") } : {}),
+        });
+      }
+    });
+  }
+
+  // Parse C2PA / JUMBF Content Credentials (PNG caBX / JPEG APP11)
+  const jumbfBytes = extractC2paJumbfBytes(bytes, format);
+  let c2pa: C2paForensicsResult | null = null;
+  if (jumbfBytes) {
+    c2pa = parseC2paManifest(jumbfBytes);
+    if (c2pa.detected) {
+      containerDetails.hasC2paBox = true;
+      for (const tag of c2pa.tags) {
+        containerDetails.textEntries.push({
+          key: tag.key,
+          value: tag.value,
+          category: tag.category,
+        });
+      }
+      for (const evt of c2pa.historyEvents) {
+        xmpForensics.historyTimeline.push({
+          ...evt,
+          step: xmpForensics.historyTimeline.length + 1,
+        });
+      }
+    }
+  }
+
   const structure = extractImageStructure(bytes, format);
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   const hash = [...new Uint8Array(digest)]
