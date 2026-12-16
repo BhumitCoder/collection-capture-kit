@@ -2,8 +2,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   analyzeImage,
+  computeDHashDistance,
   detectImageFormat,
+  extractContainerDetails,
   extractImageStructure,
+  extractXmpForensics,
+  fetchImageForInspection,
   formatBytes,
   metadataFreeFilename,
   sanitizeImageBytes,
@@ -313,5 +317,99 @@ describe("image file inspection helpers", () => {
     expect(result.mimeType).toBe("image/jpeg");
     const structure = extractImageStructure(result.bytes, "JPEG");
     expect(structure.some((s) => s.name.includes("EXIF"))).toBe(false);
+  });
+
+  it("extracts full XMP A–Z editing history timeline and creator fields", () => {
+    const xmpXml = `<x:xmpmeta xmlns:x="adobe:ns:meta/">
+      <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+        <rdf:Description xmp:CreatorTool="Adobe Photoshop 25.0" dc:rights="Times Jewels">
+          <xmpMM:History>
+            <rdf:Seq>
+              <rdf:li stEvt:action="created" stEvt:when="2026-10-01T10:00:00Z" stEvt:softwareAgent="Sony Alpha 7R V" />
+              <rdf:li stEvt:action="saved" stEvt:when="2026-10-02T14:22:00Z" stEvt:softwareAgent="Adobe Lightroom Classic" stEvt:changed="/metadata" />
+            </rdf:Seq>
+          </xmpMM:History>
+        </rdf:Description>
+      </rdf:RDF>
+    </x:xmpmeta>`;
+
+    const result = extractXmpForensics(new TextEncoder().encode(xmpXml));
+    expect(result.fields).toContainEqual({
+      key: "xmp:CreatorTool",
+      value: "Adobe Photoshop 25.0",
+    });
+    expect(result.historyTimeline).toHaveLength(2);
+    expect(result.historyTimeline[0]).toMatchObject({
+      step: 1,
+      action: "created",
+      software: "Sony Alpha 7R V",
+    });
+    expect(result.historyTimeline[1]).toMatchObject({
+      step: 2,
+      action: "saved",
+      software: "Adobe Lightroom Classic",
+    });
+  });
+
+  it("extracts PNG DPI, bit depth, and embedded tEXt blocks as readable A–Z details", () => {
+    const makeChunk = (type: string, data: number[]) => {
+      const buf = new Uint8Array(12 + data.length);
+      const view = new DataView(buf.buffer);
+      view.setUint32(0, data.length, false);
+      for (let i = 0; i < 4; i += 1) buf[4 + i] = type.charCodeAt(i);
+      buf.set(data, 8);
+      return buf;
+    };
+    const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const textPayload = Array.from(new TextEncoder().encode("Software\0Adobe Photoshop CC"));
+    // 11811 px/m = 300 DPI
+    const physPayload = [0x00, 0x00, 0x2e, 0x23, 0x00, 0x00, 0x2e, 0x23, 0x01];
+    const parts = [
+      sig,
+      makeChunk("IHDR", [0, 0, 0, 10, 0, 0, 0, 10, 8, 6, 0, 0, 0]),
+      makeChunk("pHYs", physPayload),
+      makeChunk("tEXt", textPayload),
+      makeChunk("IEND", []),
+    ];
+    const png = new Uint8Array(parts.reduce((sum, p) => sum + p.length, 0));
+    let offset = 0;
+    for (const part of parts) {
+      png.set(part, offset);
+      offset += part.length;
+    }
+
+    const details = extractContainerDetails(png, "PNG");
+    expect(details.bitDepth).toBe("8-bit RGBA");
+    expect(details.dpi).toBe("300 DPI");
+    expect(details.textEntries).toContainEqual({
+      key: "PNG tEXt · Software",
+      value: "Adobe Photoshop CC",
+      category: "Embedded Text",
+    });
+  });
+
+  it("computes visual dHash Hamming distances cleanly", () => {
+    expect(computeDHashDistance("0000000000000000", "0000000000000000")).toBe(0);
+    expect(computeDHashDistance("0000000000000000", "0000000000000001")).toBe(1);
+    expect(computeDHashDistance("Unavailable", "0000000000000000")).toBeNull();
+  });
+
+  it("fetches remote image bytes directly and falls back to /api/media on CORS block", async () => {
+    const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValueOnce(new TypeError("CORS blocked"))
+      .mockResolvedValueOnce(
+        new Response(jpegBytes, {
+          status: 200,
+          headers: { "Content-Type": "image/jpeg" },
+        }),
+      );
+
+    const fetched = await fetchImageForInspection("https://cdn.shopify.com/s/files/ring.jpg");
+    expect(fetched.fetchedViaProxy).toBe(true);
+    expect(fetched.filename).toBe("ring.jpg");
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(String(fetchSpy.mock.calls[1]?.[0])).toContain("/api/media?url=");
   });
 });

@@ -10,6 +10,7 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as FolderCleanRouteImport } from './routes/folder-clean'
 import { Route as InspectRouteImport } from './routes/inspect'
 import { Route as ApiMediaRouteImport } from './routes/api/media'
 import { Route as ApiShopifyRouteImport } from './routes/api/shopify'
@@ -17,6 +18,11 @@ import { Route as ApiShopifyRouteImport } from './routes/api/shopify'
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const FolderCleanRoute = FolderCleanRouteImport.update({
+  id: '/folder-clean',
+  path: '/folder-clean',
   getParentRoute: () => rootRouteImport,
 } as any)
 const InspectRoute = InspectRouteImport.update({
@@ -37,12 +43,14 @@ const ApiShopifyRoute = ApiShopifyRouteImport.update({
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/folder-clean': typeof FolderCleanRoute
   '/inspect': typeof InspectRoute
   '/api/media': typeof ApiMediaRoute
   '/api/shopify': typeof ApiShopifyRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/folder-clean': typeof FolderCleanRoute
   '/inspect': typeof InspectRoute
   '/api/media': typeof ApiMediaRoute
   '/api/shopify': typeof ApiShopifyRoute
@@ -50,20 +58,28 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/folder-clean': typeof FolderCleanRoute
   '/inspect': typeof InspectRoute
   '/api/media': typeof ApiMediaRoute
   '/api/shopify': typeof ApiShopifyRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/inspect' | '/api/media' | '/api/shopify'
+  fullPaths: '/' | '/folder-clean' | '/inspect' | '/api/media' | '/api/shopify'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/inspect' | '/api/media' | '/api/shopify'
-  id: '__root__' | '/' | '/inspect' | '/api/media' | '/api/shopify'
+  to: '/' | '/folder-clean' | '/inspect' | '/api/media' | '/api/shopify'
+  id:
+    | '__root__'
+    | '/'
+    | '/folder-clean'
+    | '/inspect'
+    | '/api/media'
+    | '/api/shopify'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  FolderCleanRoute: typeof FolderCleanRoute
   InspectRoute: typeof InspectRoute
   ApiMediaRoute: typeof ApiMediaRoute
   ApiShopifyRoute: typeof ApiShopifyRoute
@@ -76,6 +92,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/folder-clean': {
+      id: '/folder-clean'
+      path: '/folder-clean'
+      fullPath: '/folder-clean'
+      preLoaderRoute: typeof FolderCleanRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/inspect': {
@@ -104,6 +127,7 @@ declare module '@tanstack/react-router' {
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  FolderCleanRoute: FolderCleanRoute,
   InspectRoute: InspectRoute,
   ApiMediaRoute: ApiMediaRoute,
   ApiShopifyRoute: ApiShopifyRoute,

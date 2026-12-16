@@ -1,22 +1,45 @@
 import { createFileRoute } from "@tanstack/react-router";
 
+import { AppShell } from "@/components/app-shell";
 import { ImageInspector } from "@/components/image-inspector";
-import { Topbar } from "@/components/topbar";
+
+export type InspectSearchParams = {
+  url?: string | undefined;
+  name?: string | undefined;
+  store?: string | undefined;
+  handle?: string | undefined;
+};
 
 export const Route = createFileRoute("/inspect")({
+  validateSearch: (search: Record<string, unknown>): InspectSearchParams => ({
+    url:
+      typeof search["url"] === "string" && search["url"].trim() ? search["url"].trim() : undefined,
+    name:
+      typeof search["name"] === "string" && search["name"].trim()
+        ? search["name"].trim()
+        : undefined,
+    store:
+      typeof search["store"] === "string" && search["store"].trim()
+        ? search["store"].trim()
+        : undefined,
+    handle:
+      typeof search["handle"] === "string" && search["handle"].trim()
+        ? search["handle"].trim()
+        : undefined,
+  }),
   head: () => ({
     meta: [
-      { title: "Image Details & Metadata Cleaner | Studio Vault" },
+      { title: "Image Details & A–Z Forensic Report | Studio Vault" },
       {
         name: "description",
         content:
-          "Inspect EXIF, XMP, color profiles, file structure, and visual fingerprints locally in your browser, then export metadata-free copies.",
+          "Inspect full A–Z EXIF, XMP editing history, color profiles, file structure, and visual fingerprints locally, then download a PDF audit report or clean metadata-free copies.",
       },
-      { property: "og:title", content: "Image Details & Metadata Cleaner | Studio Vault" },
+      { property: "og:title", content: "Image Details & A–Z Forensic Report | Studio Vault" },
       {
         property: "og:description",
         content:
-          "Audit image metadata privately on your device and download clean metadata-free copies.",
+          "Audit image metadata and editing history privately on your device, export A–Z PDF reports, and download clean metadata-free copies.",
       },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary" },
@@ -26,14 +49,21 @@ export const Route = createFileRoute("/inspect")({
 });
 
 function InspectPage() {
+  const search = Route.useSearch();
+
   return (
-    <div className="min-h-screen bg-background text-foreground">
-      <Topbar
-        activePage="inspect"
-        caption="IMAGE INSPECTION"
-        statusText="Private · Browser-only processing"
+    <AppShell
+      activeSection="inspect"
+      breadcrumbGroup="Media & Forensics"
+      breadcrumbPage="Image Details (A–Z)"
+      statusText="Browser-only processing"
+    >
+      <ImageInspector
+        initialUrl={search.url}
+        initialName={search.name}
+        initialStore={search.store}
+        initialProductHandle={search.handle}
       />
-      <ImageInspector />
-    </div>
+    </AppShell>
   );
 }

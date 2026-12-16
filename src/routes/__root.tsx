@@ -7,7 +7,10 @@ import {
   useRouter,
   type ErrorComponentProps,
 } from "@tanstack/react-router";
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+
+import { PinLogin } from "@/components/pin-login";
+import { isVaultUnlocked } from "@/lib/vault-auth";
 
 import appCss from "../styles.css?url";
 
@@ -121,5 +124,37 @@ function RootShell({ children }: { children: ReactNode }) {
 }
 
 function RootComponent() {
+  const [authStatus, setAuthStatus] = useState<"checking" | "locked" | "unlocked">(() => {
+    if (typeof window !== "undefined" && import.meta.env?.MODE === "test") {
+      return isVaultUnlocked() ? "unlocked" : "locked";
+    }
+    return "checking";
+  });
+
+  useEffect(() => {
+    const syncAuth = () => {
+      setAuthStatus(isVaultUnlocked() ? "unlocked" : "locked");
+    };
+    syncAuth();
+    window.addEventListener("studio-vault:auth-changed", syncAuth);
+    window.addEventListener("storage", syncAuth);
+    return () => {
+      window.removeEventListener("studio-vault:auth-changed", syncAuth);
+      window.removeEventListener("storage", syncAuth);
+    };
+  }, []);
+
+  if (authStatus === "checking") {
+    return (
+      <div className="pin-auth-screen" aria-busy="true">
+        <div className="pin-auth-loading">Loading Studio Vault…</div>
+      </div>
+    );
+  }
+
+  if (authStatus === "locked") {
+    return <PinLogin onUnlock={() => setAuthStatus("unlocked")} />;
+  }
+
   return <Outlet />;
 }

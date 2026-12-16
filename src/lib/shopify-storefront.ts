@@ -60,6 +60,8 @@ export type ShopifyProductSummary = {
   handle: string;
   product_type?: string;
   vendor?: string;
+  tags?: string[] | string;
+  variants?: Array<{ id?: number; title?: string; sku?: string; price?: string }>;
   images: Array<{ src: string; alt?: string | null }>;
 };
 
@@ -107,9 +109,51 @@ export type ExportProgress = {
   filesDownloaded?: number;
   filesTotal?: number;
   filesSkipped?: number;
+  filesPending?: number;
+  productsPending?: number;
+  percent?: number;
   bytesDownloaded?: number;
   archivePercent?: number;
 };
+
+export function computeExportProgressPercent(progress: ExportProgress): number {
+  const productRatio =
+    progress.productCount > 0
+      ? Math.min(1, Math.max(0, progress.product / progress.productCount))
+      : 0;
+  const totalFiles = progress.filesTotal ?? 0;
+  const processedFiles = (progress.filesDownloaded ?? 0) + (progress.filesSkipped ?? 0);
+  const filesRatio = totalFiles > 0 ? Math.min(1, Math.max(0, processedFiles / totalFiles)) : 0;
+
+  if (progress.phase === "products") {
+    return Math.min(10, Math.round(productRatio * 10));
+  }
+  if (progress.phase === "details") {
+    return 10 + Math.round(productRatio * 15);
+  }
+  if (progress.phase === "media") {
+    return 25 + Math.round((totalFiles > 0 ? filesRatio : productRatio) * 60);
+  }
+  if (progress.phase === "archive") {
+    return Math.min(100, 85 + Math.round(((progress.archivePercent ?? 0) / 100) * 15));
+  }
+  return Math.round(productRatio * 100);
+}
+
+export function withComputedProgress(progress: ExportProgress): ExportProgress {
+  const totalFiles = progress.filesTotal ?? 0;
+  const doneFiles = progress.filesDownloaded ?? 0;
+  const skippedFiles = progress.filesSkipped ?? 0;
+  const filesPending = Math.max(0, totalFiles - doneFiles - skippedFiles);
+  const productsPending = Math.max(0, progress.productCount - progress.product);
+  const percent = computeExportProgressPercent(progress);
+  return {
+    ...progress,
+    filesPending,
+    productsPending,
+    percent,
+  };
+}
 
 export type ArchiveFilenameMode = "original" | "neutral" | "seo";
 
@@ -125,6 +169,7 @@ export type ArchiveCleanOptions = {
   includeAdGrowthKit?: boolean | undefined;
   brandName?: string | undefined;
   brandDomain?: string | undefined;
+  imageNamePrefix?: string | undefined;
 };
 
 export const FULL_CLEAN_OPTIONS: ArchiveCleanOptions = {
@@ -185,8 +230,13 @@ export function getArchiveDownloadFilename(
 ): string {
   const mode = resolveFilenameMode(options);
   if (mode === "seo") {
-    const brandSlug = slugifySeo(normalizeBrandName(options?.brandName ?? ""), 32);
-    return `${brandSlug}-seo-export.zip`;
+    const rawPrefix =
+      options?.imageNamePrefix !== undefined ? options.imageNamePrefix : (options?.brandName ?? "");
+    const prefixSlug = slugifySeo(
+      rawPrefix.trim() || normalizeBrandName(options?.brandName ?? ""),
+      32,
+    );
+    return `${prefixSlug}-seo-export.zip`;
   }
   if (mode === "neutral") {
     return "studio-export-clean.zip";
@@ -664,14 +714,21 @@ export async function createProductsArchive(
   store: string,
   collection: ShopifyCollection,
   products: ShopifyProductSummary[],
-  onProgress: (progress: ExportProgress) => void,
+  onProgressRaw: (progress: ExportProgress) => void,
   signal?: AbortSignal,
   cleanOptions?: Partial<ArchiveCleanOptions>,
 ): Promise<{ blob: Blob; result: ExportResult }> {
+  const onProgress = (update: ExportProgress) => onProgressRaw(withComputedProgress(update));
   const filenameMode = resolveFilenameMode(cleanOptions);
   const brandName = normalizeBrandName(cleanOptions?.brandName ?? "");
   const brandDomain = normalizeBrandDomain(cleanOptions?.brandDomain ?? "");
   const brandSlug = slugifySeo(brandName, 28);
+  const hasCustomImagePrefix = cleanOptions?.imageNamePrefix !== undefined;
+  const effectiveImagePrefix = hasCustomImagePrefix
+    ? cleanOptions.imageNamePrefix
+      ? slugifySeo(cleanOptions.imageNamePrefix, 32)
+      : ""
+    : brandSlug;
   const includeSeoKit = Boolean(cleanOptions?.includeSeoKit);
   const includeAdGrowthKit = Boolean(cleanOptions?.includeAdGrowthKit);
   const imageTransform: ImageTransformOptions | undefined =
@@ -737,9 +794,7 @@ export async function createProductsArchive(
     bytesDownloaded: 0,
   });
 
-  const productDetails: Array<ShopifyProductDetail | undefined> = new Array(
-    uniqueProducts.length,
-  );
+  const productDetails: Array<ShopifyProductDetail | undefined> = new Array(uniqueProducts.length);
   const productDetailErrors: Array<string | undefined> = new Array(uniqueProducts.length);
   let checkedProducts = 0;
   await runWithConcurrency(
@@ -857,7 +912,9 @@ export async function createProductsArchive(
         productFolder = `${collectionFolder}/${folderRelativeName}`;
       }
 
-      const seoFilePrefix = slugifySeo(`${brandSlug}-${seoHandle}`, 60);
+      const seoFilePrefix = effectiveImagePrefix
+        ? slugifySeo(`${effectiveImagePrefix}-${seoHandle}`, 60)
+        : slugifySeo(seoHandle, 60);
       const assets = getProductAssets(detail, origin, {
         mode: filenameMode,
         seoPrefix: seoFilePrefix,
@@ -1290,10 +1347,11 @@ export async function createProductsArchive(
 export async function createCollectionsArchive(
   store: string,
   selections: CollectionProductSelection[],
-  onProgress: (progress: ExportProgress) => void,
+  onProgressRaw: (progress: ExportProgress) => void,
   signal?: AbortSignal,
   cleanOptions?: Partial<ArchiveCleanOptions>,
 ): Promise<{ blob: Blob; result: ExportResult }> {
+  const onProgress = (update: ExportProgress) => onProgressRaw(withComputedProgress(update));
   const uniqueSelections = selections
     .map((selection) => {
       const seen = new Set<string>();
@@ -1331,17 +1389,23 @@ export async function createCollectionsArchive(
   for (const [selectionIndex, selection] of uniqueSelections.entries()) {
     throwIfAborted(signal);
     let localFilesTotal = 0;
+    let localBytesDownloaded = 0;
     const { blob, result } = await createProductsArchive(
       store,
       selection.collection,
       selection.products,
       (update) => {
         localFilesTotal = update.filesTotal ?? localFilesTotal;
+        localBytesDownloaded = Math.max(localBytesDownloaded, update.bytesDownloaded ?? 0);
         const archivePercent =
           update.phase === "archive"
             ? Math.min(
                 90,
-                Math.round(((selectionIndex + (update.archivePercent ?? 0) / 100) / uniqueSelections.length) * 90),
+                Math.round(
+                  ((selectionIndex + (update.archivePercent ?? 0) / 100) /
+                    uniqueSelections.length) *
+                    90,
+                ),
               )
             : undefined;
         onProgress({
@@ -1354,7 +1418,7 @@ export async function createCollectionsArchive(
           filesDownloaded: completedFiles + (update.filesDownloaded ?? 0),
           filesTotal: completedFilesTotal + (update.filesTotal ?? localFilesTotal),
           filesSkipped: completedSkipped + (update.filesSkipped ?? 0),
-          bytesDownloaded: completedBytes + (update.bytesDownloaded ?? 0),
+          bytesDownloaded: completedBytes + localBytesDownloaded,
           ...(archivePercent !== undefined ? { archivePercent } : {}),
         });
       },
@@ -1389,7 +1453,7 @@ export async function createCollectionsArchive(
     completedProducts += result.products;
     completedFiles += result.files;
     completedSkipped += result.skipped;
-    completedBytes += 0;
+    completedBytes += localBytesDownloaded;
     completedFilesTotal += localFilesTotal;
     cleanedImages += result.cleanedImages ?? 0;
     hasCleanedImageCount ||= result.cleanedImages !== undefined;

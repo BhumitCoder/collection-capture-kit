@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { createMemoryHistory, createRouter, RouterProvider } from "@tanstack/react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { lockVaultSession } from "@/lib/vault-auth";
 import { routeTree } from "@/routeTree.gen";
 
 describe("Studio Vault pages", () => {
@@ -285,21 +286,28 @@ describe("Studio Vault pages", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Select all products" }));
     await waitFor(() => {
-      const selectedCount = screen.getByText("26");
-      expect(selectedCount.parentElement).toHaveTextContent("26 products selected");
+      const matches = screen.getAllByText("26");
+      const dockMatch = matches.find((node) =>
+        node.parentElement?.textContent?.includes("26 products selected"),
+      );
+      expect(dockMatch).toBeTruthy();
     });
 
     const ringPagesRequested = fetchMock.mock.calls.filter(([input]) => {
       const requestUrl =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       const url = new URL(requestUrl, window.location.origin);
-      return url.searchParams.get("type") === "products" && url.searchParams.get("handle") === "rings";
+      return (
+        url.searchParams.get("type") === "products" && url.searchParams.get("handle") === "rings"
+      );
     });
-    expect(ringPagesRequested.some(([input]) => {
-      const requestUrl =
-        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      return new URL(requestUrl, window.location.origin).searchParams.get("page") === "2";
-    })).toBe(true);
+    expect(
+      ringPagesRequested.some(([input]) => {
+        const requestUrl =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        return new URL(requestUrl, window.location.origin).searchParams.get("page") === "2";
+      }),
+    ).toBe(true);
   });
 
   it("loads the next product page automatically when the list reaches its scroll sentinel", async () => {
@@ -377,5 +385,127 @@ describe("Studio Vault pages", () => {
         return url.searchParams.get("type") === "products" && url.searchParams.get("page") === "2";
       }),
     ).toBe(true);
+  });
+
+  it("fetches image details from a URL in /inspect and shows PDF download & A–Z tags", async () => {
+    const jpegBytes = new Uint8Array([
+      0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x01, 0x01,
+      0x2c, 0x01, 0x2c, 0x00, 0x00, 0xff, 0xd9,
+    ]);
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(jpegBytes, {
+        status: 200,
+        headers: { "Content-Type": "image/jpeg" },
+      }),
+    );
+
+    const router = createRouter({
+      routeTree,
+      history: createMemoryHistory({ initialEntries: ["/inspect"] }),
+    });
+    render(<RouterProvider router={router} />);
+
+    const urlInput = await screen.findByLabelText(/Image URL to inspect/i);
+    fireEvent.change(urlInput, {
+      target: { value: "https://cdn.shopify.com/s/files/1/diamond-stud.jpg" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Fetch image details/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "diamond-stud.jpg" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Download PDF/i })).toBeEnabled();
+    });
+    expect(screen.getByRole("button", { name: /Verify clean/i })).toBeEnabled();
+
+    const expandTagsBtn = screen.getByRole("button", { name: /View all \d+ tags \(A–Z\)/i });
+    fireEvent.click(expandTagsBtn);
+    await waitFor(() => {
+      expect(screen.getAllByText("JFIF Version").length).toBeGreaterThanOrEqual(2);
+    });
+  });
+
+  it("includes an Inspect link on catalog product cards pointing to /inspect", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("type=collections")) {
+        return new Response(
+          JSON.stringify({
+            collections: [
+              { id: 1, title: "Rings", handle: "rings", products_count: 1, image: null },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          products: [
+            {
+              id: 101,
+              title: "Emerald Solitaire",
+              handle: "emerald-solitaire",
+              vendor: "Studio",
+              images: [{ src: "https://cdn.shopify.com/s/files/1/ring.jpg" }],
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const router = createRouter({
+      routeTree,
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    render(<RouterProvider router={router} />);
+
+    const inspectLink = await screen.findByRole("link", { name: /Inspect/i });
+    expect(inspectLink).toHaveAttribute("href", expect.stringContaining("/inspect"));
+    expect(inspectLink).toHaveAttribute("href", expect.stringContaining("emerald-solitaire"));
+  });
+
+  it("requires PIN 9652 when locked, unlocks Studio Vault, and re-locks on Log out", async () => {
+    lockVaultSession();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ collections: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    const router = createRouter({
+      routeTree,
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    render(<RouterProvider router={router} />);
+
+    const pinInput = await screen.findByLabelText(/Enter Access PIN/i);
+    fireEvent.change(pinInput, { target: { value: "1111" } });
+    fireEvent.click(screen.getByRole("button", { name: /Unlock Studio Vault/i }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Invalid access PIN/i);
+
+    fireEvent.change(pinInput, { target: { value: "9652" } });
+    fireEvent.click(screen.getByRole("button", { name: /Unlock Studio Vault/i }));
+
+    const logoutBtn = await screen.findByRole("button", { name: /Log out/i });
+    expect(logoutBtn).toBeInTheDocument();
+
+    fireEvent.click(logoutBtn);
+    expect(await screen.findByRole("heading", { name: /Enter Access PIN/i })).toBeInTheDocument();
+  });
+
+  it("renders the /folder-clean route with KPI cards and dynamic naming controls", async () => {
+    const router = createRouter({
+      routeTree,
+      history: createMemoryHistory({ initialEntries: ["/folder-clean"] }),
+    });
+    render(<RouterProvider router={router} />);
+
+    expect(
+      await screen.findByRole("heading", { name: /Folder Tree Metadata & History Cleaner/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText(/IMAGE STARTING NAME PREFIX/i)).toBeInTheDocument();
+    expect(screen.getByText(/Pending Files/i)).toBeInTheDocument();
   });
 });

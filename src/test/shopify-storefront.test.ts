@@ -461,9 +461,9 @@ describe("shopify storefront helpers", () => {
       products: 1,
       failures: ["Round Halo Ring · Image 1: CDN temporarily unavailable."],
     });
-    expect(
-      progress.some((update) => update.phase === "media" && update.filesTotal === 1),
-    ).toBe(true);
+    expect(progress.some((update) => update.phase === "media" && update.filesTotal === 1)).toBe(
+      true,
+    );
     const finalProgress = progress.at(-1);
     expect(finalProgress?.filesDownloaded).toBe(0);
     expect(finalProgress?.filesTotal).toBe(1);
@@ -530,5 +530,66 @@ describe("shopify storefront helpers", () => {
     expect(files).toContain("bands/products/gold-band/product.json");
     expect(files).toContain("stud-earrings/products/pearl-studs/product.json");
     expect(files).not.toContain("bands/products/pearl-studs/product.json");
+  });
+
+  it("supports custom dynamic imageNamePrefix instead of forcing default brand prefix", async () => {
+    const detailPayload = {
+      id: 707,
+      title: "Oval Diamond Band",
+      handle: "oval-diamond-band",
+      vendor: "OriginalVendor",
+      media: [{ id: 1, media_type: "image", src: "//cdn.shopify.com/s/files/1/band.jpg" }],
+    };
+
+    const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xda, 0x00, 0x04, 0x01, 0x00, 0xff, 0xd9]);
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.startsWith("/api/shopify?")) {
+        return new Response(JSON.stringify(detailPayload), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(jpegBytes, {
+        status: 200,
+        headers: { "Content-Type": "image/jpeg" },
+      });
+    });
+
+    const progressEvents: Array<{
+      percent?: number | undefined;
+      filesPending?: number | undefined;
+    }> = [];
+    const { blob } = await createProductsArchive(
+      "https://stienhardt.com",
+      { id: 1, title: "Bands", handle: "bands", products_count: 1, image: null },
+      [{ id: 707, title: "Oval Diamond Band", handle: "oval-diamond-band", images: [] }],
+      (p) => progressEvents.push({ percent: p.percent, filesPending: p.filesPending }),
+      undefined,
+      {
+        stripImageMetadata: true,
+        cleanFilenames: true,
+        removeSourceFootprint: true,
+        filenameMode: "seo",
+        outputFormat: "original",
+        imageNamePrefix: "aurelia",
+        brandName: "Custom Brand",
+        brandDomain: "custombrand.com",
+      },
+    );
+
+    const zipBytes = await new Promise<ArrayBuffer>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as ArrayBuffer);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsArrayBuffer(blob);
+    });
+    const archive = await JSZip.loadAsync(zipBytes);
+    const files = Object.keys(archive.files).filter((name) => !archive.files[name]?.dir);
+
+    expect(files.some((f) => f.includes("/images/aurelia-oval-diamond-band-01.jpg"))).toBe(true);
+    expect(files.some((f) => f.includes("times-jewels"))).toBe(false);
+    expect(progressEvents.some((p) => (p.percent ?? 0) >= 85)).toBe(true);
+    expect(progressEvents.some((p) => p.filesPending !== undefined)).toBe(true);
   });
 });
