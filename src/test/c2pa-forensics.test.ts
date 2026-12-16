@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { extractC2paJumbfBytes, parseC2paManifest } from "@/lib/c2pa-forensics";
-import { analyzeImage, extractXmpForensics } from "@/lib/image-forensics";
+import { analyzeImage, extractXmpForensics, stripPngMetadata } from "@/lib/image-forensics";
 
 function be32(value: number): number[] {
   return [(value >>> 24) & 0xff, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff];
@@ -122,6 +122,17 @@ describe("C2PA caBX/APP11 & ExtendedXMP Photoshop history extraction", () => {
         .find((s) => s.title === "Signatures & provenance")
         ?.values.some((v) => v.value.includes("O: OpenAI")),
     ).toBe(true);
+
+    const cleanPng = stripPngMetadata(png);
+    expect(extractC2paJumbfBytes(cleanPng, "PNG")).toBeNull();
+    const cleanReport = await analyzeImage(
+      new Blob([cleanPng], { type: "image/png" }),
+      "Robot-clean.png",
+    );
+    expect(cleanReport.historyTimeline).toHaveLength(0);
+    expect(
+      cleanReport.allTags.some((t) => /c2pa|openai|chatgpt/i.test(`${t.key} ${t.value}`)),
+    ).toBe(false);
   });
 
   it("reassembles multi-segment JPEG ExtendedXMP & parses nested <rdf:Description> History steps", () => {

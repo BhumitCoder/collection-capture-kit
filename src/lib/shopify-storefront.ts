@@ -35,6 +35,7 @@ import {
   stripSourceBrandText,
   type ProductSeoRecord,
 } from "@/lib/seo-kit";
+import { stripVideoContainerMetadata } from "@/lib/video-forensics";
 
 const envDefaultStore =
   typeof import.meta !== "undefined" && import.meta.env?.["VITE_DEFAULT_STORE_URL"]
@@ -674,6 +675,9 @@ async function addRemoteFile(
       ? injectCleanBrandOwnership(sanitized.bytes, sanitized.mimeType, options.brandOwnership)
       : sanitized.bytes;
     finalContentType = sanitized.mimeType;
+    cleaned = true;
+  } else if (options.kind === "video" && options.stripImageMetadata) {
+    finalBytes = stripVideoContainerMetadata(bytes, contentType);
     cleaned = true;
   }
 

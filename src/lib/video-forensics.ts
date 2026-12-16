@@ -982,9 +982,21 @@ function scrubBoxToFree(output: Uint8Array, box: IsoBox): void {
   output.fill(0, box.start + box.headerSize, box.end);
 }
 
+function zeroFullBoxTimestamps(output: Uint8Array, box: IsoBox): void {
+  // Inside mvhd / tkhd / mdhd FullBox: version (1B) + flags (3B), then creationTime + modificationTime
+  const p = box.start + box.headerSize;
+  if (p + 12 > box.end) return;
+  const version = output[p] ?? 0;
+  if (version === 1 && p + 20 <= box.end) {
+    output.fill(0, p + 4, p + 20);
+  } else {
+    output.fill(0, p + 4, p + 12);
+  }
+}
+
 /**
- * Strips metadata atoms (`udta`, `meta`, Adobe XMP `uuid`) from MP4/MOV/M4V containers losslessly
- * without shifting `mdat` byte offsets, keeping playback 100% intact.
+ * Strips metadata atoms (`udta`, `meta`, Adobe XMP `uuid`) and container timestamps (`mvhd`, `tkhd`, `mdhd`)
+ * from MP4/MOV/M4V containers losslessly without shifting `mdat` byte offsets.
  */
 export function stripVideoContainerMetadata(
   bytes: Uint8Array,
@@ -1006,6 +1018,8 @@ export function stripVideoContainerMetadata(
         )) {
           if (moovChild.type === "udta" || moovChild.type === "meta" || moovChild.type === "uuid") {
             scrubBoxToFree(output, moovChild);
+          } else if (moovChild.type === "mvhd") {
+            zeroFullBoxTimestamps(output, moovChild);
           } else if (moovChild.type === "trak") {
             for (const trakChild of readIsoBoxes(
               output,
@@ -1014,6 +1028,18 @@ export function stripVideoContainerMetadata(
             )) {
               if (trakChild.type === "udta" || trakChild.type === "meta") {
                 scrubBoxToFree(output, trakChild);
+              } else if (trakChild.type === "tkhd") {
+                zeroFullBoxTimestamps(output, trakChild);
+              } else if (trakChild.type === "mdia") {
+                for (const mdiaChild of readIsoBoxes(
+                  output,
+                  trakChild.start + trakChild.headerSize,
+                  trakChild.end,
+                )) {
+                  if (mdiaChild.type === "mdhd") {
+                    zeroFullBoxTimestamps(output, mdiaChild);
+                  }
+                }
               }
             }
           }

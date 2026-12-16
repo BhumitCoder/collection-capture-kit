@@ -240,7 +240,7 @@ describe("shopify storefront helpers", () => {
       FULL_CLEAN_OPTIONS,
     );
 
-    expect(result).toEqual({ files: 3, skipped: 0, products: 1, cleanedImages: 2 });
+    expect(result).toEqual({ files: 3, skipped: 0, products: 1, cleanedImages: 3 });
 
     const zipBytes = await new Promise<ArrayBuffer>((resolve, reject) => {
       const reader = new FileReader();

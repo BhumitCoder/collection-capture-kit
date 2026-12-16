@@ -119,5 +119,6 @@ describe("video forensics & lossless metadata scrubber", () => {
     const reReport = await analyzeImage(cleanBlob, "ring-showcase-clean.mp4");
     expect(reReport.allTags.some((t) => t.value.includes("Premiere"))).toBe(false);
     expect(reReport.allTags.some((t) => t.value.includes("21.1702"))).toBe(false);
+    expect(reReport.allTags.some((t) => /CreationDate|ModifyDate/i.test(t.key))).toBe(false);
   });
 });

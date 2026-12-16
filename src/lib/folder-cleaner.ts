@@ -5,6 +5,7 @@ import {
   type ImageTransformOptions,
 } from "@/lib/image-forensics";
 import { NEUTRAL_ZIP_DATE } from "@/lib/shopify-storefront";
+import { stripVideoContainerMetadata } from "@/lib/video-forensics";
 
 export type TreeFileStatus = "pending" | "cleaned" | "copied" | "skipped";
 
@@ -16,6 +17,7 @@ export type TreeFileItem = {
   filename: string;
   size: number;
   isImage: boolean;
+  isVideo?: boolean | undefined;
   status: TreeFileStatus;
   outputPath?: string | undefined;
   cleanedSize?: number | undefined;
@@ -57,10 +59,16 @@ export type FolderCleanResult = {
 };
 
 const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|gif|avif|bmp|tiff?|svg)$/i;
+const VIDEO_EXT_REGEX = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
 
 export function isImageFilename(filename: string, mimeType = ""): boolean {
   if (mimeType.toLowerCase().startsWith("image/")) return true;
   return IMAGE_EXT_REGEX.test(filename);
+}
+
+export function isVideoFilename(filename: string, mimeType = ""): boolean {
+  if (mimeType.toLowerCase().startsWith("video/")) return true;
+  return VIDEO_EXT_REGEX.test(filename);
 }
 
 export function normalizeTreePath(rawPath: string): string {
@@ -163,6 +171,7 @@ export function buildTreeItemsFromRawFiles(
       filename,
       size: entry.blob.size,
       isImage: isImageFilename(filename, entry.blob.type),
+      isVideo: isVideoFilename(filename, entry.blob.type),
       status: "pending",
     });
   }
@@ -319,7 +328,9 @@ export async function cleanFolderTreeToZip(
   ) => void,
   signal?: AbortSignal,
 ): Promise<FolderCleanResult> {
-  const activeItems = options.includeNonImages ? items : items.filter((item) => item.isImage);
+  const activeItems = options.includeNonImages
+    ? items
+    : items.filter((item) => item.isImage || item.isVideo);
   if (activeItems.length === 0) {
     throw new Error("No eligible files found in the selected folder tree.");
   }
@@ -360,7 +371,42 @@ export async function cleanFolderTreeToZip(
     try {
       const bytes = await readBlobBytes(item.blob);
 
-      if (item.isImage && (options.stripMetadata || transform)) {
+      if (item.isVideo && options.stripMetadata) {
+        const cleanVideoBytes = stripVideoContainerMetadata(bytes, item.blob.type);
+        const outputPath = buildCleanTreeTargetPath(item.relativePath, {
+          startingPrefix: options.startingPrefix,
+          outputFormat: "original",
+        });
+        zip.file(
+          outputPath,
+          cleanVideoBytes,
+          options.neutralizeTimestamps ? { date: NEUTRAL_ZIP_DATE } : undefined,
+        );
+        done += 1;
+        cleanedImages += 1;
+        bytesAfter += cleanVideoBytes.byteLength;
+        const pending = Math.max(0, total - done - skipped);
+        const percent = Math.min(90, Math.round(((done + skipped) / total) * 90));
+        onProgress(
+          {
+            done,
+            pending,
+            skipped,
+            total,
+            percent,
+            bytesBefore,
+            bytesAfter,
+            currentPath: item.relativePath,
+            phase: "scrubbing",
+          },
+          {
+            id: item.id,
+            status: "cleaned",
+            outputPath,
+            cleanedSize: cleanVideoBytes.byteLength,
+          },
+        );
+      } else if (item.isImage && (options.stripMetadata || transform)) {
         const sanitized = await sanitizeImageBytes(bytes, item.blob.type, transform);
         if (signal?.aborted) {
           const err = new Error("Folder clean cancelled.");
