@@ -829,6 +829,7 @@
 }
 .product-card-info {
   display: grid;
+  min-width: 0;
   min-height: 92px;
   align-content: start;
   gap: 5px;
@@ -836,6 +837,7 @@
 }
 .product-card-meta-row {
   display: flex;
+  min-width: 0;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -846,11 +848,16 @@
   gap: 4px;
   flex: 0 0 auto;
   border: 1px solid var(--border);
-  padding: 2px 6px;
+  border-radius: 6px;
+  background: #f8fafc;
+  padding: 4px 8px;
   color: var(--primary);
-  font-size: 9px;
+  font-size: 10px;
   font-weight: 600;
+  line-height: 1.2;
   text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
   transition:
     background 150ms ease,
     border-color 150ms ease;
@@ -3026,8 +3033,13 @@
 }
 .product-card-mini-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
+  min-width: 0;
+  margin-top: 6px;
+  border-top: 1px solid #f1f5f9;
+  padding-top: 8px;
 }
 .collection-cover {
   border-radius: 12px;
@@ -3457,6 +3469,7 @@
 .rank-checklist-card,
 .rank-creatives-card,
 .rank-copy-card {
+  min-width: 0;
   padding: 18px;
 }
 .rank-inputs-grid {

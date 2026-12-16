@@ -1859,35 +1859,35 @@ function Index() {
                               <span className="product-vendor">
                                 {product.vendor || product.product_type || "PRODUCT"}
                               </span>
-                              <div className="product-card-mini-actions">
-                                <button
-                                  type="button"
-                                  className="product-inspect-link"
-                                  title={`Preview ${product.title}`}
-                                  onClick={() => void openProductPreview(product)}
-                                >
-                                  <Eye aria-hidden="true" /> Preview
-                                </button>
-                                <Link
-                                  to="/inspect"
-                                  search={{ store, handle: product.handle }}
-                                  className="product-inspect-link"
-                                  title={`Inspect A–Z image details & PDF for ${product.title}`}
-                                >
-                                  <ScanSearch aria-hidden="true" /> Inspect
-                                </Link>
-                                <Link
-                                  to="/rank-studio"
-                                  search={{ store, handle: product.handle }}
-                                  className="product-inspect-link"
-                                  title={`Open Viral & Rank Studio for ${product.title}`}
-                                >
-                                  <Flame aria-hidden="true" /> Rank
-                                </Link>
-                              </div>
                             </div>
                             <h3>{product.title}</h3>
                             <span className="product-handle">/{product.handle}</span>
+                            <div className="product-card-mini-actions">
+                              <button
+                                type="button"
+                                className="product-inspect-link"
+                                title={`Preview ${product.title}`}
+                                onClick={() => void openProductPreview(product)}
+                              >
+                                <Eye aria-hidden="true" /> Preview
+                              </button>
+                              <Link
+                                to="/inspect"
+                                search={{ store, handle: product.handle }}
+                                className="product-inspect-link"
+                                title={`Inspect A–Z image details & PDF for ${product.title}`}
+                              >
+                                <ScanSearch aria-hidden="true" /> Inspect
+                              </Link>
+                              <Link
+                                to="/rank-studio"
+                                search={{ store, handle: product.handle }}
+                                className="product-inspect-link"
+                                title={`Open Viral & Rank Studio for ${product.title}`}
+                              >
+                                <Flame aria-hidden="true" /> Rank
+                              </Link>
+                            </div>
                           </div>
                         </article>
                       );
