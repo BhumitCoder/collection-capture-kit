@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   analyzeImage,
+  classifyMediaOriginUrl,
   computeDHashDistance,
   detectImageFormat,
   extractContainerDetails,
@@ -593,6 +594,14 @@ describe("image file inspection helpers", () => {
       "image.webp",
     );
     expect(bareReport.zeroHeaderDiagnosis).toContain("No EXIF, XMP, IPTC, or C2PA header tags");
+    const parseStatus = bareReport.sections
+      .find((s) => s.title === "Basic metadata")
+      ?.values.find((v) => v.label === "Container parse")?.value;
+    expect(parseStatus).toBe("Clean container (0 EXIF/XMP/IPTC segments embedded)");
+    expect(bareReport.allTags.some((t) => t.key === "WebP VP8 Bitstream")).toBe(true);
+    expect(classifyMediaOriginUrl("https://oaidalleapiprodscus.blob.core.windows.net/x.png")).toBe(
+      "OpenAI / ChatGPT DALL-E Media CDN",
+    );
   });
 
   it("computes standard pixel signal forensics (8x8 JPEG block grid, noise floor, LSB entropy, DQT signature)", () => {
@@ -630,6 +639,8 @@ describe("image file inspection helpers", () => {
     expect(sig.bitsPerPixel).toBe("1.00 bpp");
     expect(sig.dimensionGeometryHint).toContain("1024 × 1024 px");
     expect(sig.flatSmoothBlockPercent).toBeGreaterThan(0);
+    expect(sig.elaSpatialAnomaly).toBeTruthy();
+    expect(sig.resamplingHint).toBeTruthy();
 
     const dqt = computeDqtFingerprint(new Uint8Array(64).fill(16));
     expect(dqt.lumaSum).toBe(1024);

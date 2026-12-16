@@ -940,6 +940,8 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
 
   if (format === "JPEG" && bytes[0] === 0xff && bytes[1] === 0xd8) {
     const iccChunks: Array<{ seq: number; data: Uint8Array }> = [];
+    let dhtTableCount = 0;
+    let dhtHash = 0x811c9dc5;
     let offset = 2;
     while (offset + 1 < bytes.length) {
       while (offset < bytes.length && bytes[offset] !== 0xff) offset += 1;
@@ -998,20 +1000,46 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
           else if (hY === 1 && vY === 1 && hC === 1 && vC === 1) chromaSubsampling = "4:4:4";
           else chromaSubsampling = `${hY}x${vY} / ${hC}x${vC}`;
         }
+      } else if (marker === 0xc4 && payload.length >= 17) {
+        let p = 0;
+        while (p + 17 <= payload.length) {
+          dhtTableCount += 1;
+          let countSum = 0;
+          for (let k = 1; k <= 16; k += 1) countSum += payload[p + k] ?? 0;
+          const endTbl = Math.min(payload.length, p + 17 + countSum);
+          for (let j = p; j < endTbl; j += 1) {
+            dhtHash ^= payload[j] ?? 0;
+            dhtHash = Math.imul(dhtHash, 0x01000193) >>> 0;
+          }
+          p = endTbl;
+        }
       } else if (marker === 0xdb && payload.length >= 65) {
-        const pqTq = payload[0] ?? 0;
-        const tq = pqTq & 0x0f;
-        const precisionBytes = pqTq >> 4 > 0 ? 2 : 1;
-        if (tq === 0 && precisionBytes === 1 && jpegQuality === "Not applicable") {
-          const dqtSig = computeDqtFingerprint(payload.subarray(1, 65));
-          const est = estimateJpegQualityFromDqt(payload.subarray(1, 65));
-          const finalQ = est ?? dqtSig.estimatedQuality;
-          if (finalQ !== null) jpegQuality = `~${finalQ}% (DQT Luminance)`;
-          textEntries.push({
-            key: "JPEG DQT Signature",
-            value: `${dqtSig.encoderHint} · Hash ${dqtSig.checksum}`,
-            category: "Container",
-          });
+        let p = 0;
+        while (p + 65 <= payload.length) {
+          const pqTq = payload[p] ?? 0;
+          const tq = pqTq & 0x0f;
+          const precisionBytes = pqTq >> 4 > 0 ? 2 : 1;
+          const tblBytes = 64 * precisionBytes;
+          if (p + 1 + tblBytes > payload.length) break;
+          if (tq === 0 && precisionBytes === 1 && jpegQuality === "Not applicable") {
+            const dqtSig = computeDqtFingerprint(payload.subarray(p + 1, p + 65));
+            const est = estimateJpegQualityFromDqt(payload.subarray(p + 1, p + 65));
+            const finalQ = est ?? dqtSig.estimatedQuality;
+            if (finalQ !== null) jpegQuality = `~${finalQ}% (DQT Luminance)`;
+            textEntries.push({
+              key: "JPEG DQT Signature (Luma)",
+              value: `${dqtSig.encoderHint} · Hash ${dqtSig.checksum}`,
+              category: "Container",
+            });
+          } else if (tq === 1 && precisionBytes === 1) {
+            const cSig = computeDqtFingerprint(payload.subarray(p + 1, p + 65));
+            textEntries.push({
+              key: "JPEG DQT Signature (Chroma)",
+              value: `Chroma sum ${cSig.lumaSum} · Hash ${cSig.checksum}`,
+              category: "Container",
+            });
+          }
+          p += 1 + tblBytes;
         }
       } else if (marker === 0xdd && payload.length >= 2) {
         const restartInterval = ((payload[0] ?? 0) << 8) | (payload[1] ?? 0);
@@ -1174,6 +1202,13 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
       }
       textEntries.push(...parseIccProfileBytes(mergedIcc));
     }
+    if (dhtTableCount > 0) {
+      textEntries.push({
+        key: "JPEG Huffman Tables (DHT)",
+        value: `${dhtTableCount} table(s) · Hash ${dhtHash.toString(16).padStart(8, "0")}`,
+        category: "Container",
+      });
+    }
   } else if (format === "PNG" && bytes.length >= 8) {
     let offset = 8;
     while (offset + 12 <= bytes.length) {
@@ -1331,6 +1366,22 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
 
       if (fourCC === "VP8 ") {
         encoding = "WebP Lossy (VP8)";
+        if (payload.length >= 3) {
+          const frameTag = (payload[0] ?? 0) | ((payload[1] ?? 0) << 8) | ((payload[2] ?? 0) << 16);
+          const vp8Ver = (frameTag >> 1) & 0x07;
+          const part0 = frameTag >> 5;
+          const filterProfile =
+            vp8Ver === 0
+              ? "Profile 0 (Bicubic + Normal LoopFilter)"
+              : vp8Ver === 1
+                ? "Profile 1 (Bilinear + Simple LoopFilter)"
+                : `Profile ${vp8Ver}`;
+          textEntries.push({
+            key: "WebP VP8 Bitstream",
+            value: `${filterProfile} · Partition0 ${part0} B`,
+            category: "Container",
+          });
+        }
         if (
           payload.length >= 10 &&
           payload[3] === 0x9d &&
@@ -2353,6 +2404,35 @@ async function extractCompressedPngTextChunks(
   return results;
 }
 
+export function classifyMediaOriginUrl(rawUrl: string): string | null {
+  try {
+    const u = new URL(rawUrl);
+    const h = u.hostname.toLowerCase();
+    const p = u.pathname.toLowerCase();
+    if (h.includes("oaidalleapiprod") || h.includes("openai") || h.includes("chatgpt")) {
+      return "OpenAI / ChatGPT DALL-E Media CDN";
+    }
+    if (h.includes("googleusercontent") || h.includes("gstatic") || h.includes("gemini")) {
+      return "Google / Gemini Content CDN";
+    }
+    if (h.includes("fbcdn") || h.includes("cdninstagram") || h.includes("whatsapp")) {
+      return "Meta (Instagram / Facebook / WhatsApp) Re-encoding CDN";
+    }
+    if (h.includes("twimg.com")) return "X / Twitter Media CDN";
+    if (h.includes("tiktokcdn") || h.includes("muscdn")) return "TikTok Video CDN";
+    if (h.includes("shopify") || p.includes("/cdn/shop/")) return "Shopify Storefront CDN";
+    if (h.includes("cloudinary")) return "Cloudinary Transform CDN";
+    if (h.includes("imgix")) return "Imgix Optimization CDN";
+    if (h.includes("cloudflare") || p.includes("/cdn-cgi/image/")) return "Cloudflare Images CDN";
+    if (h.includes("amazonaws") || h.includes("cloudfront")) return "AWS S3 / CloudFront";
+    if (h.includes("midjourney")) return "Midjourney CDN";
+    if (h.includes("adobe") || h.includes("behance")) return "Adobe / Behance CDN";
+    return `${u.hostname} (${u.protocol.replace(":", "").toUpperCase()})`;
+  } catch {
+    return null;
+  }
+}
+
 export async function analyzeImage(
   file: Blob,
   filename: string,
@@ -2375,7 +2455,7 @@ export async function analyzeImage(
   const format = detectImageFormat(bytes, file.type);
   const { default: exifr } = await import("exifr");
   let metadata: Record<string, unknown> | null = null;
-  let metadataError = false;
+  let exifrFailed = false;
   try {
     metadata = (await exifr.parse(bytes, {
       tiff: true,
@@ -2409,9 +2489,9 @@ export async function analyzeImage(
         translateValues: true,
         reviveValues: true,
       })) as Record<string, unknown> | null;
-      metadataError = true;
+      exifrFailed = !metadata;
     } catch {
-      metadataError = true;
+      exifrFailed = true;
     }
   }
 
@@ -2522,7 +2602,26 @@ export async function analyzeImage(
     }
   }
 
+  if (source?.sourceUrl) {
+    const platformOrigin = classifyMediaOriginUrl(source.sourceUrl);
+    if (platformOrigin) {
+      containerDetails.textEntries.push({
+        key: "Platform / CDN Origin",
+        value: platformOrigin,
+        category: "Device & editing",
+      });
+    }
+  }
+
   const structure = extractImageStructure(bytes, format);
+  const hasEmbeddedMetadataSegments = structure.some((seg) =>
+    /EXIF|XMP|IPTC|ICC|JUMBF|C2PA|Text/i.test(seg.name),
+  );
+  const metadataError =
+    exifrFailed &&
+    hasEmbeddedMetadataSegments &&
+    containerDetails.textEntries.length === 0 &&
+    xmpForensics.fields.length === 0;
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   const hash = [...new Uint8Array(digest)]
     .map((value) => value.toString(16).padStart(2, "0"))
@@ -2680,7 +2779,9 @@ export async function analyzeImage(
         label: "Container parse",
         value: metadataError
           ? "Some embedded tags could not be read"
-          : "Complete for supported embedded tags",
+          : !hasEmbeddedMetadataSegments
+            ? "Clean container (0 EXIF/XMP/IPTC segments embedded)"
+            : "Complete for supported embedded tags",
       },
     );
   }
@@ -2784,6 +2885,14 @@ export async function analyzeImage(
         {
           label: "Dimension geometry",
           value: signalForensics.dimensionGeometryHint,
+        },
+        {
+          label: "Spatial ELA anomaly (4x4)",
+          value: signalForensics.elaSpatialAnomaly,
+        },
+        {
+          label: "Resampling periodicity",
+          value: signalForensics.resamplingHint,
         },
       );
     } else if (hasDimensions && file.size > 0) {

@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  ExternalLink,
   FileImage,
   FileText,
   Flame,
@@ -1481,6 +1482,14 @@ export function ImageInspector({
                               <span>Canvas Geometry</span>
                               <strong>{report.signalForensics.dimensionGeometryHint}</strong>
                             </div>
+                            <div>
+                              <span>Spatial ELA Grid</span>
+                              <strong>{report.signalForensics.elaSpatialAnomaly}</strong>
+                            </div>
+                            <div>
+                              <span>Resampling Trace</span>
+                              <strong>{report.signalForensics.resamplingHint}</strong>
+                            </div>
                           </div>
                           {(report.signalForensics.elaHeatmapUrl ||
                             report.signalForensics.noiseMapUrl ||
@@ -1523,6 +1532,58 @@ export function ImageInspector({
                               )}
                             </div>
                           )}
+                          <div className="audit-osint-bar">
+                            <span>Reverse-Origin &amp; Watermark Verification (OSINT):</span>
+                            <div className="audit-osint-links">
+                              <a
+                                href={
+                                  entry.sourceUrl
+                                    ? `https://tineye.com/search?url=${encodeURIComponent(entry.sourceUrl)}`
+                                    : "https://tineye.com/"
+                                }
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                <ExternalLink aria-hidden="true" /> TinEye Earliest Source
+                              </a>
+                              <a
+                                href={
+                                  entry.sourceUrl
+                                    ? `https://lens.google.com/uploadbyurl?url=${encodeURIComponent(entry.sourceUrl)}`
+                                    : "https://lens.google.com/"
+                                }
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                <ExternalLink aria-hidden="true" /> Google Lens Lookup
+                              </a>
+                              <a
+                                href={
+                                  entry.sourceUrl
+                                    ? `https://yandex.com/images/search?rpt=imageview&url=${encodeURIComponent(entry.sourceUrl)}`
+                                    : "https://yandex.com/images/"
+                                }
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                <ExternalLink aria-hidden="true" /> Yandex Visual Match
+                              </a>
+                              <a
+                                href="https://contentcredentials.org/verify"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                <ExternalLink aria-hidden="true" /> C2PA Verify
+                              </a>
+                              <a
+                                href="https://gemini.google.com/"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                <ExternalLink aria-hidden="true" /> Google SynthID Check
+                              </a>
+                            </div>
+                          </div>
                         </div>
                       )}
 

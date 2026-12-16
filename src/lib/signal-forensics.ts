@@ -12,6 +12,8 @@ export type SignalForensicsResult = {
   lsbEntropyBits: number;
   flatSmoothBlockPercent: number;
   dimensionGeometryHint: string;
+  elaSpatialAnomaly: string;
+  resamplingHint: string;
   dynamicRange: string;
   clippedShadowPercent: number;
   clippedHighlightPercent: number;
@@ -240,30 +242,84 @@ export function computeSignalMetricsFromRgba(
   const meanInterior = interiorCount > 0 ? interiorGrad / interiorCount : 0;
   const jpegBlockGridRatio = meanInterior > 0.05 ? meanBoundary / meanInterior : 1;
 
-  // ELA stats if recompressed RGB buffer was supplied
+  // ELA stats + 4x4 Spatial ELA Region Hotspot Detection (finds localized paste/composite edits)
   let elaMeanDelta = 0;
   let elaMaxDelta = 0;
   let elaHighCount = 0;
+  let elaSpatialAnomaly = "Unavailable";
   const recomp = options?.recompressedRgba;
   if (recomp && recomp.length >= totalPixels * 4) {
     const deltas = new Float32Array(totalPixels);
-    for (let i = 0; i < totalPixels; i += 1) {
-      const p = i * 4;
-      const d =
-        (Math.abs((rgba[p] ?? 0) - (recomp[p] ?? 0)) +
-          Math.abs((rgba[p + 1] ?? 0) - (recomp[p + 1] ?? 0)) +
-          Math.abs((rgba[p + 2] ?? 0) - (recomp[p + 2] ?? 0))) /
-        3;
-      deltas[i] = d;
-      elaMeanDelta += d;
-      if (d > elaMaxDelta) elaMaxDelta = d;
+    const tileSums = new Float64Array(16);
+    const tileCounts = new Uint32Array(16);
+    for (let y = 0; y < height; y += 1) {
+      const tr = Math.min(3, Math.floor((y * 4) / height));
+      for (let x = 0; x < width; x += 1) {
+        const i = y * width + x;
+        const p = i * 4;
+        const d =
+          (Math.abs((rgba[p] ?? 0) - (recomp[p] ?? 0)) +
+            Math.abs((rgba[p + 1] ?? 0) - (recomp[p + 1] ?? 0)) +
+            Math.abs((rgba[p + 2] ?? 0) - (recomp[p + 2] ?? 0))) /
+          3;
+        deltas[i] = d;
+        elaMeanDelta += d;
+        if (d > elaMaxDelta) elaMaxDelta = d;
+        const tc = Math.min(3, Math.floor((x * 4) / width));
+        const tileIdx = tr * 4 + tc;
+        tileSums[tileIdx] = (tileSums[tileIdx] ?? 0) + d;
+        tileCounts[tileIdx] = (tileCounts[tileIdx] ?? 0) + 1;
+      }
     }
     elaMeanDelta /= totalPixels;
     const highThreshold = Math.max(8, elaMeanDelta * 2.35);
     for (let i = 0; i < totalPixels; i += 1) {
       if ((deltas[i] ?? 0) > highThreshold) elaHighCount += 1;
     }
+
+    const rowNames = ["Top", "Upper-Mid", "Lower-Mid", "Bottom"];
+    const colNames = ["Left", "Center-L", "Center-R", "Right"];
+    const tileMeans: Array<{ idx: number; mean: number }> = [];
+    for (let t = 0; t < 16; t += 1) {
+      const cnt = tileCounts[t] ?? 0;
+      if (cnt > 0) tileMeans.push({ idx: t, mean: (tileSums[t] ?? 0) / cnt });
+    }
+    if (tileMeans.length >= 4) {
+      const sorted = [...tileMeans].sort((a, b) => a.mean - b.mean);
+      const median = sorted[Math.floor(sorted.length / 2)]?.mean ?? 0;
+      const peak = sorted[sorted.length - 1];
+      const ratio = median > 0.2 ? (peak?.mean ?? 0) / median : 1;
+      const peakR = peak ? Math.floor(peak.idx / 4) : 0;
+      const peakC = peak ? peak.idx % 4 : 0;
+      const zoneLabel = `${rowNames[peakR]}-${colNames[peakC]}`;
+      elaSpatialAnomaly =
+        ratio >= 2.1
+          ? `Localized outlier (${ratio.toFixed(1)}x median) in ${zoneLabel} quadrant`
+          : `Uniform recompression across grid (${ratio.toFixed(1)}x peak/median)`;
+    }
   }
+
+  // Horizontal pixel 2nd-derivative periodicity check (resizing / interpolation trace)
+  let oddSecondDiff = 0;
+  let evenSecondDiff = 0;
+  let secondCount = 0;
+  for (let y = 1; y < height - 1; y += 2) {
+    for (let x = 1; x < width - 1; x += 1) {
+      const idx = y * width + x;
+      const d2 = Math.abs(2 * (luma[idx] ?? 0) - (luma[idx - 1] ?? 0) - (luma[idx + 1] ?? 0));
+      if (x % 2 === 0) evenSecondDiff += d2;
+      else oddSecondDiff += d2;
+      secondCount += 1;
+    }
+  }
+  const paritySkew =
+    secondCount > 0 && oddSecondDiff + evenSecondDiff > 1
+      ? Math.abs(oddSecondDiff - evenSecondDiff) / ((oddSecondDiff + evenSecondDiff) / 2)
+      : 0;
+  const resamplingHint =
+    paritySkew >= 0.08
+      ? `Periodic interpolation skew (${(paritySkew * 100).toFixed(1)}%) — consistent with scaled/resampled grid`
+      : `Low interpolation periodicity (${(paritySkew * 100).toFixed(1)}%)`;
 
   const bitsPerPixelVal = rawBytesSize > 0 ? (rawBytesSize * 8) / fullPixels : 0;
   const uncompressedRgbBytes = fullPixels * 3;
@@ -284,6 +340,8 @@ export function computeSignalMetricsFromRgba(
     lsbEntropyBits: Number(lsbEntropyBits.toFixed(4)),
     flatSmoothBlockPercent,
     dimensionGeometryHint,
+    elaSpatialAnomaly,
+    resamplingHint,
     dynamicRange: `${Math.round(minLum)}–${Math.round(maxLum)} / 255`,
     clippedShadowPercent: Number(((clippedDark / totalPixels) * 100).toFixed(2)),
     clippedHighlightPercent: Number(((clippedBright / totalPixels) * 100).toFixed(2)),

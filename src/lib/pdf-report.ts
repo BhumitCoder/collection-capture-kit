@@ -391,6 +391,8 @@ function appendReportPages(
         ],
         ["Smooth / Grainless Area", `${sf.flatSmoothBlockPercent}% low-noise regions`],
         ["Dimension Geometry", sf.dimensionGeometryHint],
+        ["Spatial ELA Anomaly (4x4)", sf.elaSpatialAnomaly],
+        ["Resampling Periodicity", sf.resamplingHint],
       ];
       for (const [k, v] of sigRows) {
         ensureSpace(14);

@@ -4,12 +4,15 @@ import {
   type C2paForensicsResult,
 } from "@/lib/c2pa-forensics";
 import {
+  type AnalyzeImageSource,
   type ImageAuditReport,
   type ImageDataSection,
   type ImageHistoryEvent,
   type ImagePaletteColor,
   type ImageTagEntry,
   type XmpForensics,
+  classifyMediaOriginUrl,
+  computeDHashDistance,
   formatBytes,
   summarizeRgbaPixels,
 } from "@/lib/image-forensics";
@@ -761,6 +764,35 @@ async function seekVideoTo(video: HTMLVideoElement, seconds: number): Promise<vo
   });
 }
 
+function captureVideoFrameDHash(video: HTMLVideoElement): string {
+  const hc = document.createElement("canvas");
+  hc.width = 9;
+  hc.height = 8;
+  const hCtx = hc.getContext("2d", { willReadFrequently: true });
+  let dHash = "Unavailable";
+  if (hCtx) {
+    hCtx.drawImage(video, 0, 0, 9, 8);
+    const data = hCtx.getImageData(0, 0, 9, 8).data;
+    let bits = "";
+    for (let y = 0; y < 8; y += 1) {
+      for (let x = 0; x < 8; x += 1) {
+        const l = (y * 9 + x) * 4;
+        const r = l + 4;
+        const lg = 0.299 * (data[l] ?? 0) + 0.587 * (data[l + 1] ?? 0) + 0.114 * (data[l + 2] ?? 0);
+        const rg = 0.299 * (data[r] ?? 0) + 0.587 * (data[r + 1] ?? 0) + 0.114 * (data[r + 2] ?? 0);
+        bits += lg > rg ? "1" : "0";
+      }
+    }
+    dHash =
+      bits
+        .match(/.{1,4}/g)
+        ?.map((g) => parseInt(g, 2).toString(16))
+        .join("") ?? "Unavailable";
+  }
+  hc.width = 0;
+  return dHash;
+}
+
 async function probeVideoVisuals(
   file: Blob,
   rawBytesSize: number,
@@ -774,6 +806,7 @@ async function probeVideoVisuals(
   dHash: string;
   thumbnail: string | null;
   filmstripFrames: string[];
+  temporalDriftNote?: string;
   signalForensics?: SignalForensicsResult;
 }> {
   if (
@@ -854,33 +887,7 @@ async function probeVideoVisuals(
         colorSummary = summarizeRgbaPixels(ctx.getImageData(0, 0, 64, 64).data);
       }
 
-      // Compute dHash on 9x8 frame
-      let dHash = "Unavailable";
-      const hc = document.createElement("canvas");
-      hc.width = 9;
-      hc.height = 8;
-      const hCtx = hc.getContext("2d", { willReadFrequently: true });
-      if (hCtx) {
-        hCtx.drawImage(video, 0, 0, 9, 8);
-        const data = hCtx.getImageData(0, 0, 9, 8).data;
-        let bits = "";
-        for (let y = 0; y < 8; y += 1) {
-          for (let x = 0; x < 8; x += 1) {
-            const l = (y * 9 + x) * 4;
-            const r = l + 4;
-            const lg =
-              0.299 * (data[l] ?? 0) + 0.587 * (data[l + 1] ?? 0) + 0.114 * (data[l + 2] ?? 0);
-            const rg =
-              0.299 * (data[r] ?? 0) + 0.587 * (data[r + 1] ?? 0) + 0.114 * (data[r + 2] ?? 0);
-            bits += lg > rg ? "1" : "0";
-          }
-        }
-        dHash =
-          bits
-            .match(/.{1,4}/g)
-            ?.map((g) => parseInt(g, 2).toString(16))
-            .join("") ?? "Unavailable";
-      }
+      const dHash = captureVideoFrameDHash(video);
 
       // Capture opening-frame signal forensics (ELA, noise residual, 8x8 block grid, LSB entropy)
       let signalForensics: SignalForensicsResult | undefined;
@@ -891,9 +898,11 @@ async function probeVideoVisuals(
         // Optional pixel forensics gracefully skipped if video surface is protected.
       }
 
-      // Capture poster thumbnail + 3-frame timeline filmstrip (start, middle, end)
+      // Capture poster thumbnail + 3-frame timeline filmstrip (start, middle, end) + temporal dHash drift
       let thumbnail: string | null = null;
       const filmstripFrames: string[] = [];
+      const frameHashes: string[] = [];
+      let temporalDriftNote: string | undefined;
       const tc = document.createElement("canvas");
       const scale = Math.min(1, 320 / Math.max(vw, vh));
       tc.width = Math.max(1, Math.round(vw * scale));
@@ -908,6 +917,7 @@ async function probeVideoVisuals(
           for (const ratio of [0.05, 0.5, 0.9]) {
             await seekVideoTo(video, Math.max(0.05, dur * ratio));
             tCtx.drawImage(video, 0, 0, tc.width, tc.height);
+            frameHashes.push(captureVideoFrameDHash(video));
             try {
               const frameUrl = tc.toDataURL("image/jpeg", 0.72);
               if (frameUrl.startsWith("data:image/jpeg")) {
@@ -917,10 +927,24 @@ async function probeVideoVisuals(
               // Skip unreadable frame.
             }
           }
+          if (frameHashes.length >= 2) {
+            const d1 = computeDHashDistance(frameHashes[0] ?? "", frameHashes[1] ?? "");
+            const d2 =
+              frameHashes.length >= 3
+                ? computeDHashDistance(frameHashes[1] ?? "", frameHashes[2] ?? "")
+                : null;
+            const diffs = [d1, d2].filter((n): n is number => n !== null);
+            if (diffs.length > 0) {
+              const maxD = Math.max(...diffs);
+              temporalDriftNote =
+                maxD >= 18
+                  ? `Scene cut / high frame delta (max ${maxD}/64 dHash bits across timeline)`
+                  : `Continuous shot / low temporal drift (max ${maxD}/64 dHash bits)`;
+            }
+          }
         }
       }
       c.width = 0;
-      hc.width = 0;
       tc.width = 0;
 
       return {
@@ -931,6 +955,7 @@ async function probeVideoVisuals(
         dHash,
         thumbnail,
         filmstripFrames,
+        ...(temporalDriftNote ? { temporalDriftNote } : {}),
         ...(signalForensics ? { signalForensics } : {}),
       };
     }
@@ -1103,7 +1128,7 @@ export async function analyzeVideoFile(
   format: string,
   extractXmpFn: (b: Uint8Array) => XmpForensics,
   modifiedAt?: number,
-  source?: { sourceLabel?: string; sourceUrl?: string },
+  source?: AnalyzeImageSource,
 ): Promise<ImageAuditReport> {
   const digest = await crypto.subtle.digest("SHA-256", new Uint8Array(bytes));
   const hash = [...new Uint8Array(digest)].map((v) => v.toString(16).padStart(2, "0")).join("");
@@ -1155,6 +1180,26 @@ export async function analyzeVideoFile(
       key: "Track Count",
       value: `${parsedIso.trackCount} tracks`,
       category: "Container",
+    });
+  }
+  if (source?.sourceUrl) {
+    const originHost = classifyMediaOriginUrl(source.sourceUrl);
+    if (originHost) {
+      tags.push({ key: "Platform / CDN Origin", value: originHost, category: "Device & editing" });
+    }
+  }
+  if (source?.httpProvenance?.lastModified) {
+    tags.push({
+      key: "HTTP Origin Last-Modified",
+      value: source.httpProvenance.lastModified,
+      category: "Dates & times",
+    });
+  }
+  if (source?.httpProvenance?.server) {
+    tags.push({
+      key: "HTTP Origin Server",
+      value: source.httpProvenance.server,
+      category: "Device & editing",
     });
   }
 
@@ -1210,6 +1255,9 @@ export async function analyzeVideoFile(
       : []),
     ...(parsedIso?.editListSummary
       ? [{ label: "Timeline edit list (elst)", value: parsedIso.editListSummary }]
+      : []),
+    ...(visuals.temporalDriftNote
+      ? [{ label: "Timeline visual drift", value: visuals.temporalDriftNote }]
       : []),
     ...(visuals.signalForensics
       ? [
