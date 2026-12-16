@@ -201,15 +201,38 @@ export function buildProductSeoRecord(params: {
     };
   });
 
+  const currentYear = new Date().getFullYear();
   const offers: Record<string, unknown> = {
     "@type": "Offer",
     url: targetUrl,
     priceCurrency: "USD",
     availability: "https://schema.org/InStock",
+    itemCondition: "https://schema.org/NewCondition",
+    priceValidUntil: `${currentYear + 1}-12-31`,
     seller: {
       "@type": "Organization",
       name: brandName,
       url: `https://${brandDomain}`,
+    },
+    shippingDetails: {
+      "@type": "OfferShippingDetails",
+      shippingRate: {
+        "@type": "MonetaryAmount",
+        value: "0",
+        currency: "USD",
+      },
+      shippingDestination: {
+        "@type": "DefinedRegion",
+        addressCountry: "US",
+      },
+    },
+    hasMerchantReturnPolicy: {
+      "@type": "MerchantReturnPolicy",
+      applicableCountry: "US",
+      returnPolicyCategory: "https://schema.org/MerchantReturnFiniteReturnWindow",
+      merchantReturnDays: 30,
+      returnMethod: "https://schema.org/ReturnByMail",
+      returnFees: "https://schema.org/FreeReturn",
     },
   };
   let priceFormatted: string | undefined;
@@ -233,7 +256,9 @@ export function buildProductSeoRecord(params: {
       "@type": "Organization",
       name: brandName,
     },
-    copyrightNotice: `© ${new Date().getFullYear()} ${brandName}`,
+    creditText: brandName,
+    copyrightNotice: `© ${currentYear} ${brandName}`,
+    license: `https://${brandDomain}/pages/image-license`,
     acquireLicensePage: targetUrl,
   }));
 
@@ -323,13 +348,13 @@ function escapeXml(value: string): string {
 export function buildImageSitemapXml(records: ProductSeoRecord[], brand: BrandSeoConfig): string {
   const brandDomain = normalizeBrandDomain(brand.brandDomain);
   const urlEntries = records.map((record) => {
+    // Emit spec-compliant <image:loc> nodes (caption/title/license tags are deprecated by Google).
     const imageNodes = record.images
+      .slice(0, 1000)
       .map(
         (img) =>
           `    <image:image>\n` +
           `      <image:loc>${escapeXml(`https://${brandDomain}/images/${img.filename}`)}</image:loc>\n` +
-          `      <image:title>${escapeXml(record.metaTitle)}</image:title>\n` +
-          `      <image:caption>${escapeXml(img.alt)}</image:caption>\n` +
           `    </image:image>`,
       )
       .join("\n");
@@ -363,10 +388,12 @@ export function buildGoogleMerchantFeedTsv(
     "link",
     "image_link",
     "additional_image_link",
+    "lifestyle_image_link",
     "availability",
     "price",
     "brand",
     "condition",
+    "product_type",
     "google_product_category",
     "identifier_exists",
   ];
@@ -377,9 +404,12 @@ export function buildGoogleMerchantFeedTsv(
       ? `https://${brandDomain}/images/${record.images[0].filename}`
       : "";
     const extraImgs = record.images
-      .slice(1, 10)
+      .slice(1, 11)
       .map((img) => `https://${brandDomain}/images/${img.filename}`)
       .join(",");
+    const lifestyleImg = record.images[1]
+      ? `https://${brandDomain}/images/${record.images[1].filename}`
+      : "";
     return [
       record.handle,
       record.title,
@@ -387,10 +417,12 @@ export function buildGoogleMerchantFeedTsv(
       record.targetUrl,
       primaryImg,
       extraImgs,
+      lifestyleImg,
       "in_stock",
       record.priceFormatted ? `${record.priceFormatted} USD` : "",
       brandName,
       "new",
+      record.productType,
       "Apparel & Accessories > Jewelry",
       "no",
     ]
@@ -401,10 +433,63 @@ export function buildGoogleMerchantFeedTsv(
   return `${[headers.join("\t"), ...rows].join("\r\n")}\r\n`;
 }
 
+export function buildShopifyHeadSnippet(record: ProductSeoRecord, brand: BrandSeoConfig): string {
+  const brandDomain = normalizeBrandDomain(brand.brandDomain);
+  const primaryFilename = record.images[0]?.filename ?? `${record.handle}-01.webp`;
+  const heroUrl = `https://${brandDomain}/images/${primaryFilename}`;
+  const ogUrl = `https://${brandDomain}/images/${record.handle}-og-1200x630.webp`;
+  const escapedTitle = escapeXml(record.metaTitle);
+  const escapedDesc = escapeXml(record.metaDescription);
+  const escapedAlt = escapeXml(record.images[0]?.alt ?? record.title);
+
+  return [
+    `<!-- Instant-Rank <head> Directives (Google Discover + LCP + Rich Pins + OpenGraph) -->`,
+    `<meta name="robots" content="max-image-preview:large" />`,
+    `<link rel="preload" as="image" href="${escapeXml(heroUrl)}" fetchpriority="high" />`,
+    `<meta property="og:type" content="product" />`,
+    `<meta property="og:title" content="${escapedTitle}" />`,
+    `<meta property="og:description" content="${escapedDesc}" />`,
+    `<meta property="og:url" content="${escapeXml(record.targetUrl)}" />`,
+    `<meta property="og:image" content="${escapeXml(ogUrl)}" />`,
+    `<meta property="og:image:width" content="1200" />`,
+    `<meta property="og:image:height" content="630" />`,
+    `<meta property="og:image:alt" content="${escapedAlt}" />`,
+    record.priceFormatted
+      ? `<meta property="product:price:amount" content="${escapeXml(record.priceFormatted)}" />\n<meta property="product:price:currency" content="USD" />`
+      : "",
+    `<meta property="product:availability" content="instock" />`,
+    `<meta name="twitter:card" content="summary_large_image" />`,
+    `<meta name="twitter:image" content="${escapeXml(ogUrl)}" />`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+export function buildIndexNowPayload(
+  records: ProductSeoRecord[],
+  brand: BrandSeoConfig,
+  indexNowKey = "replace-with-8-to-128-char-indexnow-key",
+): string {
+  const brandDomain = normalizeBrandDomain(brand.brandDomain);
+  const cleanKey = indexNowKey.trim() || "replace-with-8-to-128-char-indexnow-key";
+  const urlList = Array.from(new Set(records.map((record) => record.targetUrl))).slice(0, 10_000);
+  return JSON.stringify(
+    {
+      host: brandDomain,
+      key: cleanKey,
+      keyLocation: `https://${brandDomain}/${cleanKey}.txt`,
+      urlList,
+    },
+    null,
+    2,
+  );
+}
+
 export function scoreImageRankAndViral(input: {
   filename: string;
   format: string;
   bytesSize: number;
+  width?: number | undefined;
   metadataTagsCount: number;
   altText: string;
   hasSchema: boolean;
@@ -412,6 +497,7 @@ export function scoreImageRankAndViral(input: {
 }): ImageRankAudit {
   const isFastFormat = /webp|avif/i.test(input.format);
   const isFastLcp = input.bytesSize > 0 && input.bytesSize <= 220 * 1024;
+  const hasDiscoverWidth = input.width === undefined || input.width <= 0 || input.width >= 1200;
   const hasDescriptiveFilename =
     /^[a-z0-9]+(?:-[a-z0-9]+){2,}\.(?:webp|jpg|jpeg|png|avif)$/i.test(input.filename) &&
     !/^(img|dsc|pxl|photo|image)[_-]?\d+/i.test(input.filename);
@@ -431,13 +517,14 @@ export function scoreImageRankAndViral(input: {
     },
     {
       id: "lcp-weight",
-      label: "Fast LCP File Size (<= 220 KB)",
-      passed: isFastLcp,
-      points: isFastLcp ? 15 : 5,
+      label: "Fast LCP File Size (<= 220 KB) & >=1200px Discover Width",
+      passed: isFastLcp && hasDiscoverWidth,
+      points: isFastLcp && hasDiscoverWidth ? 15 : isFastLcp || hasDiscoverWidth ? 8 : 3,
       maxPoints: 15,
-      tip: isFastLcp
-        ? "Lightweight asset keeps mobile LCP under 2.5s."
-        : "Resize max edge to 1600px/1200px in WebP to reduce payload weight.",
+      tip:
+        isFastLcp && hasDiscoverWidth
+          ? "Lightweight WebP >=1200px passes both Mobile LCP and Google Discover size gates."
+          : "Target >=1200px wide WebP under 220 KB with max-image-preview:large.",
     },
     {
       id: "seo-filename",
@@ -456,7 +543,7 @@ export function scoreImageRankAndViral(input: {
       points: cleanMetadata ? 15 : 0,
       maxPoints: 15,
       tip: cleanMetadata
-        ? "Source EXIF/XMP/history wiped cleanly."
+        ? "Source EXIF/XMP/history wiped cleanly (Brand Creator & Copyright preserved)."
         : `${input.metadataTagsCount} embedded tags detected; scrub A–Z before publishing.`,
     },
     {
@@ -471,23 +558,23 @@ export function scoreImageRankAndViral(input: {
     },
     {
       id: "structured-data",
-      label: "Product + ImageObject JSON-LD & XML Sitemap",
+      label: "Merchant Product + Licensable ImageObject JSON-LD & XML Sitemap",
       passed: input.hasSchema,
       points: input.hasSchema ? 15 : 0,
       maxPoints: 15,
       tip: input.hasSchema
-        ? "Ready for Google Rich Snippets & Search Console Image Sitemap."
-        : "Generate Product JSON-LD + image-sitemap.xml for instant indexing.",
+        ? "Includes MerchantReturnPolicy, ShippingDetails, ImageObject license & clean XML sitemap."
+        : "Generate Product + ImageObject JSON-LD & image-sitemap.xml for instant indexing.",
     },
     {
       id: "viral-ratios",
-      label: "Multi-Platform Viral Ratios (1:1, 4:5, 2:3, 9:16)",
+      label: "6-Surface Viral Ratios (1:1, 16:9 Discover, OG, 4:5, 2:3 Pin, 9:16)",
       passed: input.hasMultiAspectCreatives,
       points: input.hasMultiAspectCreatives ? 10 : 0,
       maxPoints: 10,
       tip: input.hasMultiAspectCreatives
-        ? "Covers Google Shopping, Meta Feed, Pinterest Pin & Reels/Stories."
-        : "Render 4:5, 2:3 & 9:16 editorial cards for full social discovery.",
+        ? "Covers Shopping 1500px, Discover 16:9, OG 1200x630, Feed 4:5, Pinterest 2:3 & Reels 9:16."
+        : "Render all 6 surface sizes for Search, Discover, Shopping, Pinterest & Reels.",
     },
   ];
 

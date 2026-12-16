@@ -1841,7 +1841,12 @@ export async function sanitizeImageBytes(
 }
 
 export type LuxuryAdCreativeVariant =
-  "meta-feed-4x5" | "story-whatsapp-9x16" | "pinterest-2x3" | "shopping-1x1";
+  | "meta-feed-4x5"
+  | "story-whatsapp-9x16"
+  | "pinterest-2x3"
+  | "shopping-1x1"
+  | "discover-16x9"
+  | "og-1200x630";
 
 export type LuxuryAdCreativeSpec = {
   variant: LuxuryAdCreativeVariant;
@@ -1923,8 +1928,20 @@ export async function renderLuxuryAdCreative(
   const isStory = spec.variant === "story-whatsapp-9x16";
   const isPinterest = spec.variant === "pinterest-2x3";
   const isShopping = spec.variant === "shopping-1x1";
-  const width = isShopping ? 1200 : isPinterest ? 1000 : 1080;
-  const height = isShopping ? 1200 : isStory ? 1920 : isPinterest ? 1500 : 1350;
+  const isDiscover = spec.variant === "discover-16x9";
+  const isOg = spec.variant === "og-1200x630";
+  const width = isShopping ? 1500 : isDiscover ? 1280 : isOg ? 1200 : isPinterest ? 1000 : 1080;
+  const height = isShopping
+    ? 1500
+    : isDiscover
+      ? 720
+      : isOg
+        ? 630
+        : isStory
+          ? 1920
+          : isPinterest
+            ? 1500
+            : 1350;
 
   const canvas = document.createElement("canvas");
   canvas.width = width;
@@ -1939,13 +1956,15 @@ export async function renderLuxuryAdCreative(
   try {
     const studioBg = sampleStudioBackground(sourceCanvas);
 
-    if (isShopping) {
-      // Clean 1:1 studio frame compliant with Google Shopping & Merchant Center (zero overlaid text).
+    if (isShopping || isDiscover || isOg) {
+      // Clean studio framing with zero overlaid text for Google Shopping (1500x1500),
+      // Google Discover (1280x720 16:9), and OpenGraph link previews (1200x630).
       ctx.fillStyle = studioBg;
       ctx.fillRect(0, 0, width, height);
-      const pad = 42;
-      const avail = width - pad * 2;
-      const scale = Math.min(avail / sourceCanvas.width, avail / sourceCanvas.height);
+      const pad = isShopping ? 75 : 36;
+      const availW = width - pad * 2;
+      const availH = height - pad * 2;
+      const scale = Math.min(availW / sourceCanvas.width, availH / sourceCanvas.height);
       const drawW = Math.max(1, Math.round(sourceCanvas.width * scale));
       const drawH = Math.max(1, Math.round(sourceCanvas.height * scale));
       const drawX = Math.round((width - drawW) / 2);
@@ -2174,10 +2193,11 @@ export function injectCleanBrandOwnership(
       `<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?>` +
       `<x:xmpmeta xmlns:x="adobe:ns:meta/">` +
       `<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">` +
-      `<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmpRights="http://ns.adobe.com/xap/1.0/rights/">` +
+      `<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmpRights="http://ns.adobe.com/xap/1.0/rights/" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/">` +
       `<dc:title>${escapeXmpValue(meta.title)}</dc:title>` +
       `<dc:description>${escapeXmpValue(meta.description)}</dc:description>` +
       `<dc:creator>${escapeXmpValue(meta.brandName)}</dc:creator>` +
+      `<photoshop:Credit>${escapeXmpValue(meta.brandName)}</photoshop:Credit>` +
       `<dc:rights>${escapeXmpValue(meta.copyright)}</dc:rights>` +
       `<xmpRights:WebStatement>${escapeXmpValue(meta.url)}</xmpRights:WebStatement>` +
       `</rdf:Description></rdf:RDF></x:xmpmeta>` +

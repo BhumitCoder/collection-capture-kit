@@ -37,8 +37,10 @@ import {
 import {
   buildGoogleMerchantFeedTsv,
   buildImageSitemapXml,
+  buildIndexNowPayload,
   buildProductSeoRecord,
   buildSeoKitCsv,
+  buildShopifyHeadSnippet,
   DEFAULT_BRAND_SEO,
   normalizeBrandDomain,
   normalizeBrandName,
@@ -109,6 +111,7 @@ function RankStudioPage() {
   const [sourceMime, setSourceMime] = useState("image/jpeg");
   const [sourcePreviewUrl, setSourcePreviewUrl] = useState("");
   const [sourceTagCount, setSourceTagCount] = useState<number>(0);
+  const [sourceWidth, setSourceWidth] = useState<number | undefined>(undefined);
 
   const [optimizedWebp, setOptimizedWebp] = useState<{
     bytes: Uint8Array;
@@ -193,10 +196,11 @@ function RankStudioPage() {
         filename: targetFilename,
         format: activeFormat,
         bytesSize: activeBytesSize > 0 ? activeBytesSize : 140_000,
+        width: sourceWidth,
         metadataTagsCount: activeMetadataCount,
         altText: seoRecord.images[0]?.alt ?? "",
         hasSchema: true,
-        hasMultiAspectCreatives: Object.keys(creatives).length >= 2 || Boolean(sourceImageBytes),
+        hasMultiAspectCreatives: Object.keys(creatives).length >= 4 || Boolean(sourceImageBytes),
       }),
     [
       activeBytesSize,
@@ -205,8 +209,27 @@ function RankStudioPage() {
       creatives,
       seoRecord.images,
       sourceImageBytes,
+      sourceWidth,
       targetFilename,
     ],
+  );
+
+  const shopifyHeadSnippet = useMemo(
+    () =>
+      buildShopifyHeadSnippet(seoRecord, {
+        brandName: cleanBrand,
+        brandDomain: cleanDomain,
+      }),
+    [cleanBrand, cleanDomain, seoRecord],
+  );
+
+  const indexNowPayload = useMemo(
+    () =>
+      buildIndexNowPayload([seoRecord], {
+        brandName: cleanBrand,
+        brandDomain: cleanDomain,
+      }),
+    [cleanBrand, cleanDomain, seoRecord],
   );
 
   const loadBlobIntoStudio = async (blob: Blob, labelName: string) => {
@@ -223,8 +246,11 @@ function RankStudioPage() {
       const audit = await analyzeImage(blob, labelName);
       if (audit.thumbnail) URL.revokeObjectURL(audit.thumbnail);
       setSourceTagCount(audit.totalTagsCount);
+      const widthMatch = audit.dimensions?.match(/^(\d+)\s*[x×]/i);
+      setSourceWidth(widthMatch ? Number.parseInt(widthMatch[1] ?? "", 10) : undefined);
     } catch {
       setSourceTagCount(0);
+      setSourceWidth(undefined);
     }
   };
 
@@ -265,6 +291,8 @@ function RankStudioPage() {
       const subline = formatCreativeSubline(attrs);
       const variants: LuxuryAdCreativeVariant[] = [
         "shopping-1x1",
+        "discover-16x9",
+        "og-1200x630",
         "meta-feed-4x5",
         "pinterest-2x3",
         "story-whatsapp-9x16",
@@ -417,6 +445,13 @@ function RankStudioPage() {
     downloadImage(new Blob([csv], { type: "text/csv" }), `${seoHandle}-seo-import.csv`);
   };
 
+  const downloadIndexNow = () => {
+    downloadImage(
+      new Blob([indexNowPayload], { type: "application/json" }),
+      "indexnow-payload.json",
+    );
+  };
+
   return (
     <AppShell
       activeSection="rank-studio"
@@ -489,6 +524,9 @@ function RankStudioPage() {
             <Button variant="outline" onClick={downloadMerchantFeed}>
               <ArrowDownToLine /> Merchant TSV
             </Button>
+            <Button variant="outline" onClick={downloadIndexNow}>
+              <ArrowDownToLine /> IndexNow JSON
+            </Button>
           </div>
         </div>
 
@@ -535,11 +573,11 @@ function RankStudioPage() {
               <span className="kpi-dot kpi-dot-green" />
               <span>Multi-Ratio Cards</span>
             </div>
-            <div className="kpi-value kpi-value-green">{Object.keys(creatives).length}/4</div>
+            <div className="kpi-value kpi-value-green">{Object.keys(creatives).length}/6</div>
             <div className="kpi-bar kpi-bar-green">
-              <span style={{ width: `${(Object.keys(creatives).length / 4) * 100}%` }} />
+              <span style={{ width: `${(Object.keys(creatives).length / 6) * 100}%` }} />
             </div>
-            <div className="kpi-foot">1:1, 4:5 Feed, 2:3 Pin, 9:16 Reels</div>
+            <div className="kpi-foot">1:1, 16:9 Discover, OG, 4:5, 2:3, 9:16</div>
           </div>
 
           <div className="kpi-card">
@@ -726,19 +764,42 @@ function RankStudioPage() {
               <div className="rank-empty-box">
                 <ImageIcon aria-hidden="true" />
                 <p>
-                  Upload a photo or paste a URL above to render your clean WebP + 4 viral cards.
+                  Upload a photo or paste a URL above to render your clean WebP + all 6 discovery
+                  cards (Shopping, Discover, OpenGraph, Feed, Pinterest, Reels).
                 </p>
               </div>
             ) : (
               <div className="rank-creative-grid">
                 {(
                   [
-                    { id: "shopping-1x1", title: "Google Shopping 1:1", suffix: "shopping-1x1" },
-                    { id: "meta-feed-4x5", title: "IG / Meta Feed 4:5", suffix: "feed-4x5" },
-                    { id: "pinterest-2x3", title: "Pinterest Viral 2:3", suffix: "pinterest-2x3" },
+                    {
+                      id: "shopping-1x1",
+                      title: "Google Shopping 1:1 (1500px)",
+                      suffix: "shopping-1x1",
+                    },
+                    {
+                      id: "discover-16x9",
+                      title: "Google Discover 16:9 (1280×720)",
+                      suffix: "discover-16x9",
+                    },
+                    {
+                      id: "og-1200x630",
+                      title: "OpenGraph Share 1200×630",
+                      suffix: "og-1200x630",
+                    },
+                    {
+                      id: "meta-feed-4x5",
+                      title: "IG / Meta Feed 4:5 (1080×1350)",
+                      suffix: "feed-4x5",
+                    },
+                    {
+                      id: "pinterest-2x3",
+                      title: "Pinterest Viral 2:3 (1000×1500)",
+                      suffix: "pinterest-2x3",
+                    },
                     {
                       id: "story-whatsapp-9x16",
-                      title: "Reels / Story 9:16",
+                      title: "Reels / Story 9:16 (Safe-Zone)",
                       suffix: "reels-9x16",
                     },
                   ] as const
@@ -805,9 +866,19 @@ function RankStudioPage() {
                   value: seoRecord.images[0]?.alt ?? "",
                 },
                 {
+                  key: "shopify-head",
+                  label: "Shopify <head> Snippet (max-image-preview:large + LCP + Rich Pins)",
+                  value: shopifyHeadSnippet,
+                },
+                {
                   key: "json-ld",
-                  label: "Product + ImageObject JSON-LD",
+                  label: "Product + Licensable ImageObject JSON-LD",
                   value: JSON.stringify(seoRecord.jsonLd, null, 2),
+                },
+                {
+                  key: "indexnow",
+                  label: "IndexNow API Payload (Bing / Yandex / ChatGPT Instant Crawl)",
+                  value: indexNowPayload,
                 },
               ].map((snippet) => (
                 <div key={snippet.key} className="rank-snippet-item">

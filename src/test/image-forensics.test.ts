@@ -426,6 +426,7 @@ describe("image file inspection helpers", () => {
     const xmp = extractXmpForensics(taggedJpeg);
     expect(xmp.historyTimeline).toHaveLength(0);
     expect(xmp.fields).toContainEqual({ key: "dc:title", value: "Emerald Solitaire Ring" });
+    expect(xmp.fields).toContainEqual({ key: "photoshop:Credit", value: "My Luxury Brand" });
     expect(xmp.fields).toContainEqual({ key: "dc:rights", value: "© 2026 My Luxury Brand" });
   });
 });

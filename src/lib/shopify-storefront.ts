@@ -24,8 +24,10 @@ import {
 import {
   buildGoogleMerchantFeedTsv,
   buildImageSitemapXml,
+  buildIndexNowPayload,
   buildProductSeoRecord,
   buildSeoKitCsv,
+  buildShopifyHeadSnippet,
   DEFAULT_BRAND_SEO,
   normalizeBrandDomain,
   normalizeBrandName,
@@ -1257,6 +1259,15 @@ export async function createProductsArchive(
       buildGoogleMerchantFeedTsv(seoRecords, brandConfig),
       zipOpts,
     );
+    zip.file(
+      `${collectionFolder}/seo-kit/indexnow-payload.json`,
+      buildIndexNowPayload(seoRecords, brandConfig),
+      zipOpts,
+    );
+    const headSnippetsHtml = seoRecords
+      .map((record) => `<!-- ${record.title} -->\n${buildShopifyHeadSnippet(record, brandConfig)}`)
+      .join("\n\n");
+    zip.file(`${collectionFolder}/seo-kit/shopify-head-snippets.html`, headSnippetsHtml, zipOpts);
     zip.file(
       `${collectionFolder}/seo-kit/product-schemas.json`,
       JSON.stringify(

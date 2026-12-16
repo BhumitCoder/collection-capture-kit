@@ -4,10 +4,12 @@ import {
   buildGoogleMerchantFeedTsv,
   buildImageAltText,
   buildImageSitemapXml,
+  buildIndexNowPayload,
   buildProductSeoRecord,
   buildSeoKitCsv,
   buildSeoMetaDescription,
   buildSeoMetaTitle,
+  buildShopifyHeadSnippet,
   DEFAULT_BRAND_SEO,
   normalizeBrandDomain,
   scoreImageRankAndViral,
@@ -92,15 +94,33 @@ describe("Times Jewels SEO kit generator", () => {
     expect(xml).toContain(
       "https://timesjewels.com/images/times-jewels-1-5ct-oval-solitaire-ring-01.webp",
     );
+    expect(xml).not.toContain("<image:caption>");
+    expect(xml).not.toContain("<image:title>");
 
     const tsv = buildGoogleMerchantFeedTsv([record], DEFAULT_BRAND_SEO);
     expect(tsv).toContain("3250.00 USD");
     expect(tsv).toContain("Times Jewels");
+    expect(tsv).toContain("lifestyle_image_link");
+
+    const headHtml = buildShopifyHeadSnippet(record, DEFAULT_BRAND_SEO);
+    expect(headHtml).toContain('content="max-image-preview:large"');
+    expect(headHtml).toContain('fetchpriority="high"');
+    expect(headHtml).toContain('property="og:image"');
+
+    const indexNow = JSON.parse(buildIndexNowPayload([record], DEFAULT_BRAND_SEO)) as {
+      host: string;
+      urlList: string[];
+    };
+    expect(indexNow.host).toBe("timesjewels.com");
+    expect(indexNow.urlList).toEqual([
+      "https://timesjewels.com/products/1-5ct-oval-solitaire-ring",
+    ]);
 
     const audit = scoreImageRankAndViral({
       filename: "times-jewels-1-5ct-oval-solitaire-ring-01.webp",
       format: "WebP",
       bytesSize: 120_000,
+      width: 1500,
       metadataTagsCount: 0,
       altText: record.images[0]?.alt ?? "",
       hasSchema: true,

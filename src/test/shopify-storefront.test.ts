@@ -384,8 +384,10 @@ describe("shopify storefront helpers", () => {
       "times-jewels/ad-growth-kit/whatsapp-vip-concierge-scripts.txt",
       "times-jewels/seo-kit/google-merchant-feed.tsv",
       "times-jewels/seo-kit/image-sitemap.xml",
+      "times-jewels/seo-kit/indexnow-payload.json",
       "times-jewels/seo-kit/product-schemas.json",
       "times-jewels/seo-kit/seo-import.csv",
+      "times-jewels/seo-kit/shopify-head-snippets.html",
     ]);
 
     const csvText = await archive.file("times-jewels/seo-kit/seo-import.csv")?.async("text");
