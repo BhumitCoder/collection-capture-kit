@@ -9,6 +9,7 @@ import {
   extractXmpForensics,
   fetchImageForInspection,
   formatBytes,
+  injectCleanBrandOwnership,
   metadataFreeFilename,
   sanitizeImageBytes,
   stripJpegMetadata,
@@ -411,5 +412,20 @@ describe("image file inspection helpers", () => {
     expect(fetched.filename).toBe("ring.jpg");
     expect(fetchSpy).toHaveBeenCalledTimes(2);
     expect(String(fetchSpy.mock.calls[1]?.[0])).toContain("/api/media?url=");
+  });
+
+  it("injects clean brand ownership XMP/tEXt metadata cleanly without camera/history tags", () => {
+    const cleanJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xda, 0x00, 0x04, 0x01, 0x00, 0xff, 0xd9]);
+    const taggedJpeg = injectCleanBrandOwnership(cleanJpeg, "image/jpeg", {
+      title: "Emerald Solitaire Ring",
+      description: "Certified fine diamond ring",
+      brandName: "My Luxury Brand",
+      copyright: "© 2026 My Luxury Brand",
+      url: "https://myluxury.com/products/emerald-solitaire",
+    });
+    const xmp = extractXmpForensics(taggedJpeg);
+    expect(xmp.historyTimeline).toHaveLength(0);
+    expect(xmp.fields).toContainEqual({ key: "dc:title", value: "Emerald Solitaire Ring" });
+    expect(xmp.fields).toContainEqual({ key: "dc:rights", value: "© 2026 My Luxury Brand" });
   });
 });

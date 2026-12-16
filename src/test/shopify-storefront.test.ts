@@ -380,7 +380,10 @@ describe("shopify storefront helpers", () => {
       "times-jewels/ad-growth-kit/google-ads-keywords.csv",
       "times-jewels/ad-growth-kit/google-ads-negative-keywords.txt",
       "times-jewels/ad-growth-kit/meta-instagram-ads.csv",
+      "times-jewels/ad-growth-kit/viral-reels-pinterest-kit.csv",
       "times-jewels/ad-growth-kit/whatsapp-vip-concierge-scripts.txt",
+      "times-jewels/seo-kit/google-merchant-feed.tsv",
+      "times-jewels/seo-kit/image-sitemap.xml",
       "times-jewels/seo-kit/product-schemas.json",
       "times-jewels/seo-kit/seo-import.csv",
     ]);

@@ -17,12 +17,28 @@ export type ProductSeoRecord = {
   productType: string;
   brandName: string;
   targetUrl: string;
+  priceFormatted?: string;
   images: Array<{
     filename: string;
     path: string;
     alt: string;
   }>;
   jsonLd: Record<string, unknown>;
+};
+
+export type RankAuditCheck = {
+  id: string;
+  label: string;
+  passed: boolean;
+  points: number;
+  maxPoints: number;
+  tip: string;
+};
+
+export type ImageRankAudit = {
+  score: number;
+  grade: "Instant-Rank Ready" | "Good Potential" | "Needs Optimization";
+  checks: RankAuditCheck[];
 };
 
 function escapeRegExp(value: string): string {
@@ -196,13 +212,30 @@ export function buildProductSeoRecord(params: {
       url: `https://${brandDomain}`,
     },
   };
+  let priceFormatted: string | undefined;
   if (
     typeof params.priceCents === "number" &&
     Number.isFinite(params.priceCents) &&
     params.priceCents > 0
   ) {
-    offers["price"] = (params.priceCents / 100).toFixed(2);
+    priceFormatted = (params.priceCents / 100).toFixed(2);
+    offers["price"] = priceFormatted;
   }
+
+  const imageObjects = images.map((img, index) => ({
+    "@type": "ImageObject",
+    contentUrl: `https://${brandDomain}/images/${img.filename}`,
+    url: `https://${brandDomain}/images/${img.filename}`,
+    name: `${cleanTitle} — View ${index + 1}`,
+    caption: img.alt,
+    representativeOfPage: index === 0,
+    creator: {
+      "@type": "Organization",
+      name: brandName,
+    },
+    copyrightNotice: `© ${new Date().getFullYear()} ${brandName}`,
+    acquireLicensePage: targetUrl,
+  }));
 
   const jsonLd: Record<string, unknown> = {
     "@context": "https://schema.org",
@@ -215,7 +248,7 @@ export function buildProductSeoRecord(params: {
       name: brandName,
     },
     url: targetUrl,
-    image: images.map((img) => `https://${brandDomain}/images/${img.filename}`),
+    image: imageObjects,
     offers,
   };
 
@@ -228,6 +261,7 @@ export function buildProductSeoRecord(params: {
     productType: cleanType,
     brandName,
     targetUrl,
+    ...(priceFormatted ? { priceFormatted } : {}),
     images,
     jsonLd,
   };
@@ -275,4 +309,191 @@ export function buildSeoKitCsv(records: ProductSeoRecord[]): string {
 
   // Prefix with UTF-8 BOM so Excel and Google Sheets open Unicode punctuation cleanly.
   return `\uFEFF${[headers.map(escapeCsvCell).join(","), ...rows].join("\r\n")}\r\n`;
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+export function buildImageSitemapXml(records: ProductSeoRecord[], brand: BrandSeoConfig): string {
+  const brandDomain = normalizeBrandDomain(brand.brandDomain);
+  const urlEntries = records.map((record) => {
+    const imageNodes = record.images
+      .map(
+        (img) =>
+          `    <image:image>\n` +
+          `      <image:loc>${escapeXml(`https://${brandDomain}/images/${img.filename}`)}</image:loc>\n` +
+          `      <image:title>${escapeXml(record.metaTitle)}</image:title>\n` +
+          `      <image:caption>${escapeXml(img.alt)}</image:caption>\n` +
+          `    </image:image>`,
+      )
+      .join("\n");
+    return (
+      `  <url>\n` +
+      `    <loc>${escapeXml(record.targetUrl)}</loc>\n` +
+      `${imageNodes ? `${imageNodes}\n` : ""}` +
+      `  </url>`
+    );
+  });
+
+  return (
+    `<?xml version="1.0" encoding="UTF-8"?>\n` +
+    `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"\n` +
+    `        xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">\n` +
+    `${urlEntries.join("\n")}\n` +
+    `</urlset>\n`
+  );
+}
+
+export function buildGoogleMerchantFeedTsv(
+  records: ProductSeoRecord[],
+  brand: BrandSeoConfig,
+): string {
+  const brandName = normalizeBrandName(brand.brandName);
+  const brandDomain = normalizeBrandDomain(brand.brandDomain);
+  const headers = [
+    "id",
+    "title",
+    "description",
+    "link",
+    "image_link",
+    "additional_image_link",
+    "availability",
+    "price",
+    "brand",
+    "condition",
+    "google_product_category",
+    "identifier_exists",
+  ];
+  const sanitizeTab = (val: string) => val.replace(/[\t\r\n]+/g, " ").trim();
+
+  const rows = records.map((record) => {
+    const primaryImg = record.images[0]
+      ? `https://${brandDomain}/images/${record.images[0].filename}`
+      : "";
+    const extraImgs = record.images
+      .slice(1, 10)
+      .map((img) => `https://${brandDomain}/images/${img.filename}`)
+      .join(",");
+    return [
+      record.handle,
+      record.title,
+      record.metaDescription,
+      record.targetUrl,
+      primaryImg,
+      extraImgs,
+      "in_stock",
+      record.priceFormatted ? `${record.priceFormatted} USD` : "",
+      brandName,
+      "new",
+      "Apparel & Accessories > Jewelry",
+      "no",
+    ]
+      .map(sanitizeTab)
+      .join("\t");
+  });
+
+  return `${[headers.join("\t"), ...rows].join("\r\n")}\r\n`;
+}
+
+export function scoreImageRankAndViral(input: {
+  filename: string;
+  format: string;
+  bytesSize: number;
+  metadataTagsCount: number;
+  altText: string;
+  hasSchema: boolean;
+  hasMultiAspectCreatives: boolean;
+}): ImageRankAudit {
+  const isFastFormat = /webp|avif/i.test(input.format);
+  const isFastLcp = input.bytesSize > 0 && input.bytesSize <= 220 * 1024;
+  const hasDescriptiveFilename =
+    /^[a-z0-9]+(?:-[a-z0-9]+){2,}\.(?:webp|jpg|jpeg|png|avif)$/i.test(input.filename) &&
+    !/^(img|dsc|pxl|photo|image)[_-]?\d+/i.test(input.filename);
+  const cleanMetadata = input.metadataTagsCount <= 5;
+  const strongAlt = input.altText.trim().length >= 25;
+
+  const checks: RankAuditCheck[] = [
+    {
+      id: "format",
+      label: "Next-Gen WebP/AVIF Format",
+      passed: isFastFormat,
+      points: isFastFormat ? 15 : 5,
+      maxPoints: 15,
+      tip: isFastFormat
+        ? "WebP/AVIF delivers fast Google Core Web Vitals (LCP)."
+        : "Convert JPEG/PNG to WebP for faster page loads and higher Google rank.",
+    },
+    {
+      id: "lcp-weight",
+      label: "Fast LCP File Size (<= 220 KB)",
+      passed: isFastLcp,
+      points: isFastLcp ? 15 : 5,
+      maxPoints: 15,
+      tip: isFastLcp
+        ? "Lightweight asset keeps mobile LCP under 2.5s."
+        : "Resize max edge to 1600px/1200px in WebP to reduce payload weight.",
+    },
+    {
+      id: "seo-filename",
+      label: "Keyword-Rich Dynamic Filename",
+      passed: hasDescriptiveFilename,
+      points: hasDescriptiveFilename ? 15 : 4,
+      maxPoints: 15,
+      tip: hasDescriptiveFilename
+        ? "Descriptive hyphenated slug helps Google Images understand subject."
+        : "Avoid generic IMG_001 names; use <prefix>-<product-keywords>-01.webp.",
+    },
+    {
+      id: "clean-footprint",
+      label: "Zero Competitor & Edit History Footprint",
+      passed: cleanMetadata,
+      points: cleanMetadata ? 15 : 0,
+      maxPoints: 15,
+      tip: cleanMetadata
+        ? "Source EXIF/XMP/history wiped cleanly."
+        : `${input.metadataTagsCount} embedded tags detected; scrub A–Z before publishing.`,
+    },
+    {
+      id: "alt-text",
+      label: "Descriptive Product Alt Text (>= 25 chars)",
+      passed: strongAlt,
+      points: strongAlt ? 15 : 0,
+      maxPoints: 15,
+      tip: strongAlt
+        ? "Alt text clearly describes product specs + brand."
+        : "Include carat, cut, setting, metal & brand in Alt text.",
+    },
+    {
+      id: "structured-data",
+      label: "Product + ImageObject JSON-LD & XML Sitemap",
+      passed: input.hasSchema,
+      points: input.hasSchema ? 15 : 0,
+      maxPoints: 15,
+      tip: input.hasSchema
+        ? "Ready for Google Rich Snippets & Search Console Image Sitemap."
+        : "Generate Product JSON-LD + image-sitemap.xml for instant indexing.",
+    },
+    {
+      id: "viral-ratios",
+      label: "Multi-Platform Viral Ratios (1:1, 4:5, 2:3, 9:16)",
+      passed: input.hasMultiAspectCreatives,
+      points: input.hasMultiAspectCreatives ? 10 : 0,
+      maxPoints: 10,
+      tip: input.hasMultiAspectCreatives
+        ? "Covers Google Shopping, Meta Feed, Pinterest Pin & Reels/Stories."
+        : "Render 4:5, 2:3 & 9:16 editorial cards for full social discovery.",
+    },
+  ];
+
+  const score = checks.reduce((sum, check) => sum + check.points, 0);
+  const grade: ImageRankAudit["grade"] =
+    score >= 85 ? "Instant-Rank Ready" : score >= 60 ? "Good Potential" : "Needs Optimization";
+
+  return { score, grade, checks };
 }

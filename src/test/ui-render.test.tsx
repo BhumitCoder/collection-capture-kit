@@ -508,4 +508,18 @@ describe("Studio Vault pages", () => {
     expect(screen.getByLabelText(/IMAGE STARTING NAME PREFIX/i)).toBeInTheDocument();
     expect(screen.getByText(/Pending Files/i)).toBeInTheDocument();
   });
+
+  it("renders the /rank-studio route with Rank Score, XML Sitemap & Merchant TSV exports", async () => {
+    const router = createRouter({
+      routeTree,
+      history: createMemoryHistory({ initialEntries: ["/rank-studio"] }),
+    });
+    render(<RouterProvider router={router} />);
+
+    expect(
+      await screen.findByRole("heading", { name: /Viral & Google Instant-Rank Studio/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /image-sitemap\.xml/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Merchant TSV/i })).toBeInTheDocument();
+  });
 });

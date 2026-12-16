@@ -87,3 +87,10 @@ export function lockVaultSession(): void {
     // Ignore storage unavailability.
   }
 }
+
+export function triggerVaultLock(): void {
+  lockVaultSession();
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("studio-vault:auth-changed"));
+  }
+}

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link } from "@tanstack/react-router";
 import {
   ArrowDownToLine,
   ArrowLeftRight,
@@ -8,6 +9,7 @@ import {
   Copy,
   FileImage,
   FileText,
+  Flame,
   FolderArchive,
   Globe,
   History,
@@ -1247,6 +1249,16 @@ export function ImageInspector({
                       <span className="inspected-source-line">{entry.sourceLabel}</span>
                     </div>
                     <div className="inspected-actions">
+                      {entry.sourceUrl && (
+                        <Button asChild variant="outline">
+                          <Link
+                            to="/rank-studio"
+                            search={{ url: entry.sourceUrl, name: entry.filename }}
+                          >
+                            <Flame /> Rank &amp; Viral
+                          </Link>
+                        </Button>
+                      )}
                       <Button
                         variant="outline"
                         onClick={() => void downloadEntryPdf(entry)}

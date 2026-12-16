@@ -6,19 +6,24 @@ import {
   buildMetaAdsCsv,
   buildNegativeKeywordsText,
   buildProductAdKitRecord,
+  buildViralSocialCsv,
   buildWhatsappConciergeScripts,
   detectJewelryAttributes,
   formatCreativeSubline,
   type ProductAdKitRecord,
 } from "@/lib/ad-growth-kit";
 import {
+  injectCleanBrandOwnership,
   renderLuxuryAdCreative,
   sanitizeImageBytes,
+  type CleanBrandOwnership,
   type ImageFrameMode,
   type ImageOutputFormat,
   type ImageTransformOptions,
 } from "@/lib/image-forensics";
 import {
+  buildGoogleMerchantFeedTsv,
+  buildImageSitemapXml,
   buildProductSeoRecord,
   buildSeoKitCsv,
   DEFAULT_BRAND_SEO,
@@ -170,6 +175,7 @@ export type ArchiveCleanOptions = {
   brandName?: string | undefined;
   brandDomain?: string | undefined;
   imageNamePrefix?: string | undefined;
+  injectBrandOwnership?: boolean | undefined;
 };
 
 export const FULL_CLEAN_OPTIONS: ArchiveCleanOptions = {
@@ -635,6 +641,7 @@ async function addRemoteFile(
     kind: "image" | "video";
     stripImageMetadata: boolean;
     imageTransform?: ImageTransformOptions | undefined;
+    brandOwnership?: CleanBrandOwnership | undefined;
     neutralizeDate: boolean;
     returnBytes?: boolean;
     signal?: AbortSignal | undefined;
@@ -661,7 +668,9 @@ async function addRemoteFile(
   if (options.kind === "image" && (options.stripImageMetadata || hasTransform)) {
     const sanitized = await sanitizeImageBytes(bytes, contentType, options.imageTransform);
     throwIfAborted(options.signal);
-    finalBytes = sanitized.bytes;
+    finalBytes = options.brandOwnership
+      ? injectCleanBrandOwnership(sanitized.bytes, sanitized.mimeType, options.brandOwnership)
+      : sanitized.bytes;
     finalContentType = sanitized.mimeType;
     cleaned = true;
   }
@@ -915,6 +924,15 @@ export async function createProductsArchive(
       const seoFilePrefix = effectiveImagePrefix
         ? slugifySeo(`${effectiveImagePrefix}-${seoHandle}`, 60)
         : slugifySeo(seoHandle, 60);
+      const brandOwnership: CleanBrandOwnership | undefined = cleanOptions?.injectBrandOwnership
+        ? {
+            title: cleanSeoTitle,
+            description: `${cleanSeoTitle} crafted by ${brandName}`,
+            brandName,
+            copyright: `© ${new Date().getFullYear()} ${brandName}`,
+            url: `https://${brandDomain}/products/${seoHandle}`,
+          }
+        : undefined;
       const assets = getProductAssets(detail, origin, {
         mode: filenameMode,
         seoPrefix: seoFilePrefix,
@@ -940,6 +958,7 @@ export async function createProductsArchive(
               kind: asset.kind,
               stripImageMetadata: clean.stripImageMetadata,
               imageTransform,
+              brandOwnership,
               neutralizeDate: clean.removeSourceFootprint,
               returnBytes: capturePrimary,
               signal,
@@ -1047,6 +1066,7 @@ export async function createProductsArchive(
         const zipOpts = clean.removeSourceFootprint ? { date: NEUTRAL_ZIP_DATE } : undefined;
         let metaFeedRelPath = "";
         let storyRelPath = "";
+        let pinterestRelPath = "";
 
         if (primaryImageSample !== null) {
           const sample: { bytes: Uint8Array; contentType: string; path: string } =
@@ -1067,6 +1087,23 @@ export async function createProductsArchive(
             const rel = `ad-creatives/${creativeBase}-meta-feed-4x5.${ext}`;
             zip.file(`${productFolder}/${rel}`, feedCard.bytes, zipOpts);
             metaFeedRelPath = `${folderRelativeName}/${rel}`;
+            adCreativesCreated += 1;
+          }
+
+          const pinterestCard = await renderLuxuryAdCreative(sample.bytes, sample.contentType, {
+            variant: "pinterest-2x3",
+            brandName,
+            brandDomain,
+            productTitle: cleanSeoTitle,
+            subline: creativeSubline,
+            outputFormat: imageTransform?.outputFormat,
+          });
+          throwIfAborted(signal);
+          if (pinterestCard) {
+            const ext = extensionFor("", pinterestCard.mimeType);
+            const rel = `ad-creatives/${creativeBase}-pinterest-2x3.${ext}`;
+            zip.file(`${productFolder}/${rel}`, pinterestCard.bytes, zipOpts);
+            pinterestRelPath = `${folderRelativeName}/${rel}`;
             adCreativesCreated += 1;
           }
 
@@ -1103,6 +1140,7 @@ export async function createProductsArchive(
             primaryImageFile: primaryCleanImage,
             metaFeedCreative: metaFeedRelPath || primaryCleanImage,
             storyCreative: storyRelPath || primaryCleanImage,
+            pinterestCreative: pinterestRelPath || metaFeedRelPath || primaryCleanImage,
             brand: { brandName, brandDomain },
           }),
         );
@@ -1207,7 +1245,18 @@ export async function createProductsArchive(
 
   if (includeSeoKit && seoRecords.length > 0) {
     const zipOpts = clean.removeSourceFootprint ? { date: NEUTRAL_ZIP_DATE } : undefined;
+    const brandConfig = { brandName, brandDomain };
     zip.file(`${collectionFolder}/seo-kit/seo-import.csv`, buildSeoKitCsv(seoRecords), zipOpts);
+    zip.file(
+      `${collectionFolder}/seo-kit/image-sitemap.xml`,
+      buildImageSitemapXml(seoRecords, brandConfig),
+      zipOpts,
+    );
+    zip.file(
+      `${collectionFolder}/seo-kit/google-merchant-feed.tsv`,
+      buildGoogleMerchantFeedTsv(seoRecords, brandConfig),
+      zipOpts,
+    );
     zip.file(
       `${collectionFolder}/seo-kit/product-schemas.json`,
       JSON.stringify(
@@ -1239,6 +1288,11 @@ export async function createProductsArchive(
     zip.file(
       `${collectionFolder}/ad-growth-kit/meta-instagram-ads.csv`,
       buildMetaAdsCsv(adKitRecords),
+      zipOpts,
+    );
+    zip.file(
+      `${collectionFolder}/ad-growth-kit/viral-reels-pinterest-kit.csv`,
+      buildViralSocialCsv(adKitRecords),
       zipOpts,
     );
     zip.file(

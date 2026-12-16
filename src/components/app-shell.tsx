@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import {
   CircleHelp,
+  Flame,
   FolderArchive,
   FolderTree,
   Gem,
@@ -21,12 +22,12 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   hasCustomVaultPin,
-  lockVaultSession,
   resetVaultPinToDefault,
+  triggerVaultLock,
   updateVaultPin,
 } from "@/lib/vault-auth";
 
-export type AppSectionId = "catalog" | "inspect" | "folder-clean";
+export type AppSectionId = "catalog" | "inspect" | "folder-clean" | "rank-studio";
 
 type AppShellProps = {
   activeSection: AppSectionId;
@@ -35,19 +36,6 @@ type AppShellProps = {
   statusText?: string;
   children: ReactNode;
 };
-
-export function triggerVaultLock(): void {
-  lockVaultSession();
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("studio-vault:auth-changed"));
-  }
-}
-
-export function triggerVaultUnlockEvent(): void {
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("studio-vault:auth-changed"));
-  }
-}
 
 export function AppShell({
   activeSection,
@@ -149,6 +137,15 @@ export function AppShell({
             >
               <FolderTree aria-hidden="true" />
               <span>Folder Tree Cleaner</span>
+            </Link>
+            <Link
+              to="/rank-studio"
+              className={`saas-nav-item ${activeSection === "rank-studio" ? "is-active" : ""}`}
+              aria-current={activeSection === "rank-studio" ? "page" : undefined}
+              onClick={() => setMobileNavOpen(false)}
+            >
+              <Flame aria-hidden="true" />
+              <span>Viral &amp; Rank Studio</span>
             </Link>
           </div>
 
@@ -288,11 +285,17 @@ export function AppShell({
             </span>
 
             <Link
-              to={activeSection === "folder-clean" ? "/inspect" : "/folder-clean"}
+              to={activeSection === "rank-studio" ? "/folder-clean" : "/rank-studio"}
               className="saas-accent-pill"
             >
-              <FolderTree aria-hidden="true" />
-              <span>{activeSection === "folder-clean" ? "Image Audit (A–Z)" : "Tree Cleaner"}</span>
+              {activeSection === "rank-studio" ? (
+                <FolderTree aria-hidden="true" />
+              ) : (
+                <Flame aria-hidden="true" />
+              )}
+              <span>
+                {activeSection === "rank-studio" ? "Tree Cleaner" : "Rank & Viral Studio"}
+              </span>
             </Link>
 
             <div className="saas-user-chip">

@@ -7,7 +7,14 @@ describe("App routing", () => {
   it("matches /, /inspect, and server proxy API routes instead of falling back to not found", () => {
     const router = createRouter({ routeTree });
 
-    for (const pathname of ["/", "/inspect", "/folder-clean", "/api/shopify", "/api/media"]) {
+    for (const pathname of [
+      "/",
+      "/inspect",
+      "/folder-clean",
+      "/rank-studio",
+      "/api/shopify",
+      "/api/media",
+    ]) {
       const matches = router.matchRoutes(pathname);
       expect(matches.at(-1)?.routeId, pathname).not.toBe(rootRouteId);
     }

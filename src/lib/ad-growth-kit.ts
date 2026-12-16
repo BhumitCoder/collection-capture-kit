@@ -25,6 +25,7 @@ export type ProductAdKitRecord = {
   primaryImageFile: string;
   metaFeedCreative: string;
   storyCreative: string;
+  pinterestCreative?: string;
   metaAngleAspiration: string;
   metaAngleTransparency: string;
   metaAngleZeroRisk: string;
@@ -33,6 +34,10 @@ export type ProductAdKitRecord = {
   recommendedCta: string;
   instagramCaption: string;
   hashtags: string;
+  pinterestPinTitle: string;
+  pinterestPinDescription: string;
+  pinterestBoardSuggestion: string;
+  reelsHookScripts: [string, string, string];
   googleKeywordsExact: string[];
   googleKeywordsPhrase: string[];
   googleRsaHeadlines: string[];
@@ -220,6 +225,7 @@ export function buildProductAdKitRecord(params: {
   primaryImageFile: string;
   metaFeedCreative: string;
   storyCreative: string;
+  pinterestCreative?: string | undefined;
   brand: BrandSeoConfig;
 }): ProductAdKitRecord {
   const brandName = normalizeBrandName(params.brand.brandName);
@@ -306,6 +312,21 @@ export function buildProductAdKitRecord(params: {
     ),
   ];
 
+  const pinterestPinTitle = clampLength(`${cleanTitle} | ${metalText} Fine Craft`, 100);
+  const pinterestPinDescription = clampLength(
+    `Save for your inspiration board: ${displayPiece} in ${metalText} (${certText}). Complimentary resizing, insured shipping & lifetime warranty at ${brandName} (${targetUrl}). ${hashtags}`,
+    500,
+  );
+  const pinterestBoardSuggestion = attributes.category.toLowerCase().includes("engagement")
+    ? "Engagement Ring Inspiration · Quiet Luxury Diamonds"
+    : `Fine Jewelry Edit · ${attributes.category}`;
+
+  const reelsHookScripts: [string, string, string] = [
+    `HOOK 1 (0–3s Macro Daylight Sparkle): Text on screen: "Wait until natural sunlight hits this ${attributes.carat ?? "hand-cut"} ${attributes.shape ?? "diamond"}..." -> Slow 360-deg finger turn near window -> Close on ${brandDomain} link.`,
+    `HOOK 2 (0–3s Proportion & Profile Truth): Text on screen: "Why ${attributes.setting ?? "this setting"} looks bigger on the hand" -> Side-profile gallery macro -> Call out ${metalText} + ${certText}.`,
+    `HOOK 3 (0–3s Insider Quality Check): Text on screen: "3 details jewelers check before buying a ${attributes.category.toLowerCase()}" -> Point to prong symmetry, eye-clean clarity & certification -> Calm CTA: "DM 'VIDEO' for daylight clip."`,
+  ];
+
   return {
     folder: params.folder,
     handle,
@@ -315,6 +336,7 @@ export function buildProductAdKitRecord(params: {
     primaryImageFile: params.primaryImageFile,
     metaFeedCreative: params.metaFeedCreative,
     storyCreative: params.storyCreative,
+    ...(params.pinterestCreative ? { pinterestCreative: params.pinterestCreative } : {}),
     metaAngleAspiration,
     metaAngleTransparency,
     metaAngleZeroRisk,
@@ -323,6 +345,10 @@ export function buildProductAdKitRecord(params: {
     recommendedCta,
     instagramCaption,
     hashtags,
+    pinterestPinTitle,
+    pinterestPinDescription,
+    pinterestBoardSuggestion,
+    reelsHookScripts,
     googleKeywordsExact: exact,
     googleKeywordsPhrase: phrase,
     googleRsaHeadlines,
@@ -405,6 +431,40 @@ export function buildGoogleAdsCsv(records: ProductAdKitRecord[]): string {
       record.googleRsaDescriptions[0] ?? "",
       record.googleRsaDescriptions[1] ?? "",
       record.googleRsaDescriptions[2] ?? "",
+    ]
+      .map(escapeCsvCell)
+      .join(","),
+  );
+
+  return `\uFEFF${[headers.map(escapeCsvCell).join(","), ...rows].join("\r\n")}\r\n`;
+}
+
+export function buildViralSocialCsv(records: ProductAdKitRecord[]): string {
+  const headers = [
+    "Product",
+    "Target URL",
+    "Pinterest 2:3 Creative",
+    "Pinterest Pin Title (<=100)",
+    "Pinterest Pin Description",
+    "Suggested Board",
+    "Reels / Shorts Hook 1",
+    "Reels / Shorts Hook 2",
+    "Reels / Shorts Hook 3",
+    "Discovery Hashtags",
+  ];
+
+  const rows = records.map((record) =>
+    [
+      record.cleanTitle,
+      record.targetUrl,
+      record.pinterestCreative ?? record.metaFeedCreative,
+      record.pinterestPinTitle,
+      record.pinterestPinDescription,
+      record.pinterestBoardSuggestion,
+      record.reelsHookScripts[0],
+      record.reelsHookScripts[1],
+      record.reelsHookScripts[2],
+      record.hashtags,
     ]
       .map(escapeCsvCell)
       .join(","),

@@ -6,6 +6,7 @@ import {
   buildMetaAdsCsv,
   buildNegativeKeywordsText,
   buildProductAdKitRecord,
+  buildViralSocialCsv,
   buildWhatsappConciergeScripts,
   detectJewelryAttributes,
   formatCreativeSubline,
@@ -94,5 +95,23 @@ describe("Quiet-Luxury Ads & Conversion Kit", () => {
     expect(playbook).toContain("Times Jewels");
     expect(playbook).toContain("google-ads-negative-keywords.txt");
     expect(playbook).toContain("Learn More");
+
+    const record = buildProductAdKitRecord({
+      rawTitle: "2.0ct Emerald Cut Natural Diamond Solitaire Ring",
+      rawProductType: "Engagement Ring",
+      folder: "emerald-solitaire",
+      seoHandle: "emerald-solitaire",
+      primaryImageFile: "images/ring-01.webp",
+      metaFeedCreative: "ad-creatives/feed.webp",
+      storyCreative: "ad-creatives/story.webp",
+      pinterestCreative: "ad-creatives/pin-2x3.webp",
+      brand: DEFAULT_BRAND_SEO,
+    });
+    expect(record.reelsHookScripts).toHaveLength(3);
+    expect(record.pinterestPinTitle).toContain("Emerald Cut");
+
+    const viralCsv = buildViralSocialCsv([record]);
+    expect(viralCsv).toContain("Pinterest 2:3 Creative");
+    expect(viralCsv).toContain("ad-creatives/pin-2x3.webp");
   });
 });

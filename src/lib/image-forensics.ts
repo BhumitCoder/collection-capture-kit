@@ -1840,7 +1840,8 @@ export async function sanitizeImageBytes(
   }
 }
 
-export type LuxuryAdCreativeVariant = "meta-feed-4x5" | "story-whatsapp-9x16";
+export type LuxuryAdCreativeVariant =
+  "meta-feed-4x5" | "story-whatsapp-9x16" | "pinterest-2x3" | "shopping-1x1";
 
 export type LuxuryAdCreativeSpec = {
   variant: LuxuryAdCreativeVariant;
@@ -1920,8 +1921,10 @@ export async function renderLuxuryAdCreative(
   }
 
   const isStory = spec.variant === "story-whatsapp-9x16";
-  const width = 1080;
-  const height = isStory ? 1920 : 1350;
+  const isPinterest = spec.variant === "pinterest-2x3";
+  const isShopping = spec.variant === "shopping-1x1";
+  const width = isShopping ? 1200 : isPinterest ? 1000 : 1080;
+  const height = isShopping ? 1200 : isStory ? 1920 : isPinterest ? 1500 : 1350;
 
   const canvas = document.createElement("canvas");
   canvas.width = width;
@@ -1936,114 +1939,144 @@ export async function renderLuxuryAdCreative(
   try {
     const studioBg = sampleStudioBackground(sourceCanvas);
 
-    // Warm museum alabaster backdrop — calm, quiet-luxury editorial tone (zero visual fatigue).
-    ctx.fillStyle = "#FAF8F4";
-    ctx.fillRect(0, 0, width, height);
+    if (isShopping) {
+      // Clean 1:1 studio frame compliant with Google Shopping & Merchant Center (zero overlaid text).
+      ctx.fillStyle = studioBg;
+      ctx.fillRect(0, 0, width, height);
+      const pad = 42;
+      const avail = width - pad * 2;
+      const scale = Math.min(avail / sourceCanvas.width, avail / sourceCanvas.height);
+      const drawW = Math.max(1, Math.round(sourceCanvas.width * scale));
+      const drawH = Math.max(1, Math.round(sourceCanvas.height * scale));
+      const drawX = Math.round((width - drawW) / 2);
+      const drawY = Math.round((height - drawH) / 2);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(
+        sourceCanvas,
+        0,
+        0,
+        sourceCanvas.width,
+        sourceCanvas.height,
+        drawX,
+        drawY,
+        drawW,
+        drawH,
+      );
+    } else {
+      // Warm museum alabaster backdrop — calm, quiet-luxury editorial tone (zero visual fatigue).
+      ctx.fillStyle = "#FAF8F4";
+      ctx.fillRect(0, 0, width, height);
 
-    // Subtle champagne outer hairline frame.
-    const margin = isStory ? 56 : 44;
-    ctx.strokeStyle = "#DDD4C6";
-    ctx.lineWidth = 1.5;
-    ctx.strokeRect(margin, margin, width - margin * 2, height - margin * 2);
+      // Subtle champagne outer hairline frame.
+      const margin = isStory ? 56 : 44;
+      ctx.strokeStyle = "#DDD4C6";
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(margin, margin, width - margin * 2, height - margin * 2);
 
-    // Respect Instagram/WhatsApp top & bottom safe zones on 9:16 stories.
-    const topSafe = isStory ? 230 : 108;
-    const brandText = spec.brandName.trim().toUpperCase() || "TIMES JEWELS";
+      // Respect Instagram/WhatsApp top & bottom safe zones on 9:16 stories.
+      const topSafe = isStory ? 230 : isPinterest ? 112 : 108;
+      const brandText = spec.brandName.trim().toUpperCase() || "STUDIO VAULT";
 
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillStyle = "#1E3A2F";
-    ctx.font = '600 22px "Segoe UI", "Helvetica Neue", Arial, sans-serif';
-    ctx.fillText(brandText.split("").join(" "), width / 2, topSafe);
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = "#1E3A2F";
+      ctx.font = '600 22px "Segoe UI", "Helvetica Neue", Arial, sans-serif';
+      ctx.fillText(brandText.split("").join(" "), width / 2, topSafe);
 
-    // Subtle diamond divider ornament.
-    ctx.fillStyle = "#A9926E";
-    ctx.font = "400 16px Georgia, serif";
-    ctx.fillText("✦", width / 2, topSafe + 34);
+      // Subtle diamond divider ornament.
+      ctx.fillStyle = "#A9926E";
+      ctx.font = "400 16px Georgia, serif";
+      ctx.fillText("✦", width / 2, topSafe + 34);
 
-    // Recessed studio image window matched seamlessly to source background tone.
-    const frameX = isStory ? 96 : 86;
-    const frameY = isStory ? topSafe + 82 : topSafe + 64;
-    const frameW = width - frameX * 2;
-    const frameH = isStory ? 960 : 810;
+      // Recessed studio image window matched seamlessly to source background tone.
+      const frameX = isStory ? 96 : isPinterest ? 82 : 86;
+      const frameY = isStory ? topSafe + 82 : topSafe + 64;
+      const frameW = width - frameX * 2;
+      const frameH = isStory ? 960 : isPinterest ? 930 : 810;
 
-    ctx.fillStyle = studioBg;
-    ctx.fillRect(frameX, frameY, frameW, frameH);
+      ctx.fillStyle = studioBg;
+      ctx.fillRect(frameX, frameY, frameW, frameH);
 
-    // Draw jewelry centered with crisp breathing room — never cropped.
-    const pad = 34;
-    const availW = frameW - pad * 2;
-    const availH = frameH - pad * 2;
-    const scale = Math.min(availW / sourceCanvas.width, availH / sourceCanvas.height);
-    const drawW = Math.max(1, Math.round(sourceCanvas.width * scale));
-    const drawH = Math.max(1, Math.round(sourceCanvas.height * scale));
-    const drawX = Math.round(frameX + (frameW - drawW) / 2);
-    const drawY = Math.round(frameY + (frameH - drawH) / 2);
+      // Draw jewelry centered with crisp breathing room — never cropped.
+      const pad = 34;
+      const availW = frameW - pad * 2;
+      const availH = frameH - pad * 2;
+      const scale = Math.min(availW / sourceCanvas.width, availH / sourceCanvas.height);
+      const drawW = Math.max(1, Math.round(sourceCanvas.width * scale));
+      const drawH = Math.max(1, Math.round(sourceCanvas.height * scale));
+      const drawX = Math.round(frameX + (frameW - drawW) / 2);
+      const drawY = Math.round(frameY + (frameH - drawH) / 2);
 
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(
-      sourceCanvas,
-      0,
-      0,
-      sourceCanvas.width,
-      sourceCanvas.height,
-      drawX,
-      drawY,
-      drawW,
-      drawH,
-    );
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(
+        sourceCanvas,
+        0,
+        0,
+        sourceCanvas.width,
+        sourceCanvas.height,
+        drawX,
+        drawY,
+        drawW,
+        drawH,
+      );
 
-    // Delicate inner frame around studio window.
-    ctx.strokeStyle = "#E5DDD0";
-    ctx.lineWidth = 1;
-    ctx.strokeRect(frameX, frameY, frameW, frameH);
+      // Delicate inner frame around studio window.
+      ctx.strokeStyle = "#E5DDD0";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(frameX, frameY, frameW, frameH);
 
-    // Refined Georgia serif product title below image.
-    const titleStartY = frameY + frameH + (isStory ? 92 : 66);
-    ctx.fillStyle = "#1C2420";
-    ctx.font = '400 38px Georgia, "Times New Roman", serif';
-    const titleLines = wrapCanvasLines(ctx, spec.productTitle, width - 170, 2);
-    titleLines.forEach((line, idx) => {
-      ctx.fillText(line, width / 2, titleStartY + idx * 48);
-    });
+      // Refined Georgia serif product title below image.
+      const titleStartY = frameY + frameH + (isStory ? 92 : isPinterest ? 72 : 66);
+      ctx.fillStyle = "#1C2420";
+      ctx.font = '400 38px Georgia, "Times New Roman", serif';
+      const titleLines = wrapCanvasLines(ctx, spec.productTitle, width - 170, 2);
+      titleLines.forEach((line, idx) => {
+        ctx.fillText(line, width / 2, titleStartY + idx * 48);
+      });
 
-    const afterTitleY = titleStartY + titleLines.length * 48 + 16;
+      const afterTitleY = titleStartY + titleLines.length * 48 + 16;
 
-    // Quiet attribute subline (Carat · Shape · Metal / Certification).
-    ctx.fillStyle = "#6B655D";
-    ctx.font = '600 16px "Segoe UI", "Helvetica Neue", Arial, sans-serif';
-    ctx.fillText(spec.subline, width / 2, afterTitleY);
+      // Quiet attribute subline (Carat · Shape · Metal / Certification).
+      ctx.fillStyle = "#6B655D";
+      ctx.font = '600 16px "Segoe UI", "Helvetica Neue", Arial, sans-serif';
+      ctx.fillText(spec.subline, width / 2, afterTitleY);
 
-    // Subtle hairline separator above trust pillars.
-    const dividerY = afterTitleY + (isStory ? 54 : 36);
-    ctx.strokeStyle = "#DDD4C6";
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(width / 2 - 120, dividerY);
-    ctx.lineTo(width / 2 + 120, dividerY);
-    ctx.stroke();
+      // Subtle hairline separator above trust pillars.
+      const dividerY = afterTitleY + (isStory ? 54 : 36);
+      ctx.strokeStyle = "#DDD4C6";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(width / 2 - 120, dividerY);
+      ctx.lineTo(width / 2 + 120, dividerY);
+      ctx.stroke();
 
-    // Silent risk-reversal trust footer (non-pushy luxury reassurance).
-    const trustY = dividerY + (isStory ? 46 : 34);
-    ctx.fillStyle = "#3E4A44";
-    ctx.font = '500 15px "Segoe UI", "Helvetica Neue", Arial, sans-serif';
-    ctx.fillText(
-      "FREE RESIZING   ·   INSURED DELIVERY   ·   30-DAY RETURNS   ·   LIFETIME WARRANTY",
-      width / 2,
-      trustY,
-    );
+      // Silent risk-reversal trust footer (non-pushy luxury reassurance).
+      const trustY = dividerY + (isStory ? 46 : 34);
+      ctx.fillStyle = "#3E4A44";
+      ctx.font = '500 15px "Segoe UI", "Helvetica Neue", Arial, sans-serif';
+      ctx.fillText(
+        "FREE RESIZING   ·   INSURED DELIVERY   ·   30-DAY RETURNS   ·   LIFETIME WARRANTY",
+        width / 2,
+        trustY,
+      );
 
-    // Quiet domain signature (kept inside Story safe zone).
-    const domainY = isStory ? trustY + 62 : height - margin - 34;
-    ctx.fillStyle = "#1E3A2F";
-    ctx.font = '600 16px "Segoe UI", "Helvetica Neue", Arial, sans-serif';
-    const domainText = spec.brandDomain.trim().toUpperCase() || "TIMESJEWELS.COM";
-    ctx.fillText(
-      isStory ? `PRIVATE CONSULTATION  ·  ${domainText}` : domainText,
-      width / 2,
-      domainY,
-    );
+      // Quiet domain signature (kept inside Story safe zone).
+      const domainY = isStory ? trustY + 62 : height - margin - 34;
+      ctx.fillStyle = "#1E3A2F";
+      ctx.font = '600 16px "Segoe UI", "Helvetica Neue", Arial, sans-serif';
+      const domainText = spec.brandDomain.trim().toUpperCase() || "TIMESJEWELS.COM";
+      ctx.fillText(
+        isStory
+          ? `PRIVATE CONSULTATION  ·  ${domainText}`
+          : isPinterest
+            ? `SAVE FOR INSPIRATION  ·  ${domainText}`
+            : domainText,
+        width / 2,
+        domainY,
+      );
+    }
 
     const encodedBlob = await new Promise<Blob>((resolve, reject) => {
       canvas.toBlob(
@@ -2080,6 +2113,110 @@ export function downloadImage(blob: Blob, filename: string): void {
   link.click();
   link.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}
+
+export type CleanBrandOwnership = {
+  title: string;
+  description: string;
+  brandName: string;
+  copyright: string;
+  url: string;
+};
+
+function escapeXmpValue(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function pngCrc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i += 1) {
+    crc ^= bytes[i] ?? 0;
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function makePngTextChunk(keyword: string, value: string): Uint8Array {
+  const enc = new TextEncoder();
+  const keyBytes = enc.encode(keyword.slice(0, 79));
+  const valBytes = enc.encode(value.replace(/\0/g, ""));
+  const dataLen = keyBytes.length + 1 + valBytes.length;
+  const chunk = new Uint8Array(12 + dataLen);
+  const view = new DataView(chunk.buffer);
+  view.setUint32(0, dataLen, false);
+  chunk.set([0x74, 0x45, 0x58, 0x74], 4); // tEXt
+  chunk.set(keyBytes, 8);
+  chunk[8 + keyBytes.length] = 0;
+  chunk.set(valBytes, 9 + keyBytes.length);
+  const crc = pngCrc32(chunk.subarray(4, 8 + dataLen));
+  view.setUint32(8 + dataLen, crc, false);
+  return chunk;
+}
+
+/**
+ * Injects clean brand-only SEO ownership metadata (Title, Description, Creator, Copyright)
+ * AFTER all source/camera/editing history has been stripped. Zero GPS, zero camera, zero history.
+ */
+export function injectCleanBrandOwnership(
+  bytes: Uint8Array,
+  mimeType: string,
+  meta: CleanBrandOwnership,
+): Uint8Array<ArrayBuffer> {
+  const format = detectImageFormat(bytes, mimeType);
+  if (format === "JPEG" && bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    const xmpXml =
+      `<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?>` +
+      `<x:xmpmeta xmlns:x="adobe:ns:meta/">` +
+      `<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">` +
+      `<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmpRights="http://ns.adobe.com/xap/1.0/rights/">` +
+      `<dc:title>${escapeXmpValue(meta.title)}</dc:title>` +
+      `<dc:description>${escapeXmpValue(meta.description)}</dc:description>` +
+      `<dc:creator>${escapeXmpValue(meta.brandName)}</dc:creator>` +
+      `<dc:rights>${escapeXmpValue(meta.copyright)}</dc:rights>` +
+      `<xmpRights:WebStatement>${escapeXmpValue(meta.url)}</xmpRights:WebStatement>` +
+      `</rdf:Description></rdf:RDF></x:xmpmeta>` +
+      `<?xpacket end="w"?>`;
+    const header = new TextEncoder().encode("http://ns.adobe.com/xap/1.0/\0");
+    const body = new TextEncoder().encode(xmpXml);
+    const segmentLen = 2 + header.length + body.length;
+    if (segmentLen <= 65535) {
+      const app1 = new Uint8Array(2 + segmentLen);
+      app1[0] = 0xff;
+      app1[1] = 0xe1;
+      app1[2] = (segmentLen >>> 8) & 0xff;
+      app1[3] = segmentLen & 0xff;
+      app1.set(header, 4);
+      app1.set(body, 4 + header.length);
+      return concatByteArrays([bytes.subarray(0, 2), app1, bytes.subarray(2)]);
+    }
+  }
+
+  if (format === "PNG" && bytes.length >= 33) {
+    const ihdrLen = readUint32BE(bytes, 8);
+    const afterIhdr = 8 + 12 + ihdrLen;
+    if (afterIhdr <= bytes.length) {
+      const textChunks = [
+        makePngTextChunk("Title", meta.title),
+        makePngTextChunk("Description", meta.description),
+        makePngTextChunk("Author", meta.brandName),
+        makePngTextChunk("Copyright", meta.copyright),
+        makePngTextChunk("Source", meta.url),
+      ];
+      return concatByteArrays([
+        bytes.subarray(0, afterIhdr),
+        ...textChunks,
+        bytes.subarray(afterIhdr),
+      ]);
+    }
+  }
+
+  return concatByteArrays([bytes]);
 }
 
 export function metadataFreeFilename(

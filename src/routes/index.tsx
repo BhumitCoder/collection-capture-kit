@@ -8,6 +8,7 @@ import {
   CheckCheck,
   Database,
   Eye,
+  Flame,
   Gem,
   Image as ImageIcon,
   LoaderCircle,
@@ -468,10 +469,11 @@ function CleanExportControl({ options, onChange, disabled }: CleanExportControlP
                 onChange={() => onChange({ ...options, includeSeoKit: !options.includeSeoKit })}
               />
               <span>
-                <strong>Generate SEO CSV &amp; Product JSON-LD Schema</strong>
+                <strong>SEO CSV, ImageObject JSON-LD &amp; Google XML Sitemap</strong>
                 <small>
-                  Adds <code>seo-kit/seo-import.csv</code> &amp; <code>product-schemas.json</code>{" "}
-                  for <code>{options.brandDomain?.trim() || "yourstore.com"}</code>.
+                  Adds <code>seo-kit/seo-import.csv</code>, <code>image-sitemap.xml</code>,{" "}
+                  <code>google-merchant-feed.tsv</code> &amp; <code>product-schemas.json</code> for{" "}
+                  <code>{options.brandDomain?.trim() || "yourstore.com"}</code>.
                 </small>
               </span>
             </label>
@@ -484,10 +486,26 @@ function CleanExportControl({ options, onChange, disabled }: CleanExportControlP
                 }
               />
               <span>
-                <strong>Quiet-Luxury Ads &amp; WhatsApp Conversion Kit</strong>
+                <strong>Viral Reels, Pinterest 2:3 &amp; Luxury Ad Kit</strong>
                 <small>
-                  Renders calm <code>4:5</code> Meta Feed &amp; <code>9:16</code> Story/WhatsApp
-                  editorial cards plus ad keywords &amp; closing scripts.
+                  Renders calm <code>4:5</code> Feed, <code>2:3</code> Pinterest &amp;{" "}
+                  <code>9:16</code> Story cards plus Reels hook scripts &amp; ad keywords.
+                </small>
+              </span>
+            </label>
+            <label className="clean-option-row">
+              <input
+                type="checkbox"
+                checked={Boolean(options.injectBrandOwnership)}
+                onChange={() =>
+                  onChange({ ...options, injectBrandOwnership: !options.injectBrandOwnership })
+                }
+              />
+              <span>
+                <strong>Inject clean brand SEO copyright (Zero history)</strong>
+                <small>
+                  Writes only your Brand Title &amp; Copyright after wiping all source tags &amp;
+                  camera history.
                 </small>
               </span>
             </label>
@@ -1858,6 +1876,14 @@ function Index() {
                                 >
                                   <ScanSearch aria-hidden="true" /> Inspect
                                 </Link>
+                                <Link
+                                  to="/rank-studio"
+                                  search={{ store, handle: product.handle }}
+                                  className="product-inspect-link"
+                                  title={`Open Viral & Rank Studio for ${product.title}`}
+                                >
+                                  <Flame aria-hidden="true" /> Rank
+                                </Link>
                               </div>
                             </div>
                             <h3>{product.title}</h3>
@@ -2010,6 +2036,13 @@ function Index() {
                 <h2>{previewProduct.summary.title}</h2>
               </div>
               <div className="preview-modal-actions">
+                <Link
+                  to="/rank-studio"
+                  search={{ store, handle: previewProduct.summary.handle }}
+                  className="product-inspect-link"
+                >
+                  <Flame aria-hidden="true" /> Rank &amp; Viral Kit
+                </Link>
                 <Link
                   to="/inspect"
                   search={{ store, handle: previewProduct.summary.handle }}

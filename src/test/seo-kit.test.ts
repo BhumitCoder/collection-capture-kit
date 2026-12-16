@@ -1,13 +1,16 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  buildGoogleMerchantFeedTsv,
   buildImageAltText,
+  buildImageSitemapXml,
   buildProductSeoRecord,
   buildSeoKitCsv,
   buildSeoMetaDescription,
   buildSeoMetaTitle,
   DEFAULT_BRAND_SEO,
   normalizeBrandDomain,
+  scoreImageRankAndViral,
   slugifySeo,
   stripSourceBrandText,
 } from "@/lib/seo-kit";
@@ -83,5 +86,27 @@ describe("Times Jewels SEO kit generator", () => {
     expect(csv).toContain("timesjewels.com/products/1-5ct-oval-solitaire-ring");
     expect(csv).toContain("times-jewels-1-5ct-oval-solitaire-ring-01.webp");
     expect(csv.toLowerCase()).not.toContain("stienhardt");
+
+    const xml = buildImageSitemapXml([record], DEFAULT_BRAND_SEO);
+    expect(xml).toContain("<image:image>");
+    expect(xml).toContain(
+      "https://timesjewels.com/images/times-jewels-1-5ct-oval-solitaire-ring-01.webp",
+    );
+
+    const tsv = buildGoogleMerchantFeedTsv([record], DEFAULT_BRAND_SEO);
+    expect(tsv).toContain("3250.00 USD");
+    expect(tsv).toContain("Times Jewels");
+
+    const audit = scoreImageRankAndViral({
+      filename: "times-jewels-1-5ct-oval-solitaire-ring-01.webp",
+      format: "WebP",
+      bytesSize: 120_000,
+      metadataTagsCount: 0,
+      altText: record.images[0]?.alt ?? "",
+      hasSchema: true,
+      hasMultiAspectCreatives: true,
+    });
+    expect(audit.score).toBe(100);
+    expect(audit.grade).toBe("Instant-Rank Ready");
   });
 });
