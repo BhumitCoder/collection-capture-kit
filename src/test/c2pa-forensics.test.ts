@@ -23,19 +23,55 @@ function makeJumbBox(type: string, payload: Uint8Array): Uint8Array {
   return out;
 }
 
+function encodeCborText(str: string): Uint8Array {
+  const utf8 = new TextEncoder().encode(str);
+  if (utf8.byteLength < 24) {
+    const out = new Uint8Array(1 + utf8.byteLength);
+    out[0] = 0x60 | utf8.byteLength;
+    out.set(utf8, 1);
+    return out;
+  }
+  const out = new Uint8Array(2 + utf8.byteLength);
+  out[0] = 0x78;
+  out[1] = utf8.byteLength;
+  out.set(utf8, 2);
+  return out;
+}
+
 describe("C2PA caBX/APP11 & ExtendedXMP Photoshop history extraction", () => {
-  it("extracts ChatGPT/OpenAI C2PA claims, AI digitalSourceType, actions & X.509 signer from PNG caBX", async () => {
+  it("extracts ChatGPT/OpenAI RFC-8949 CBOR claims, AI digitalSourceType, actions & X.509 signer from PNG caBX", async () => {
     const labelBytes = new TextEncoder().encode("c2pa\0");
     const jumdPayload = new Uint8Array(17 + labelBytes.byteLength);
     jumdPayload.set(labelBytes, 17);
     const jumd = makeJumbBox("jumd", jumdPayload);
 
-    // Embedded DER OIDs for O="OpenAI" and CN="ChatGPT" + CBOR text claims
-    const cborText = new TextEncoder().encode(
-      "claim_generator\x00ChatGPT 4o\x00" +
-        "action\x00c2pa.created 2026-12-01T09:42:00Z\x00" +
-        "digitalSourceType\x00http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia\x00" +
-        "urn:uuid:12345678-1234-5678-9abc-1234567890ab",
+    const concatAll = (...parts: Uint8Array[]) => {
+      const total = parts.reduce((s, p) => s + p.byteLength, 0);
+      const buf = new Uint8Array(total);
+      let off = 0;
+      for (const p of parts) {
+        buf.set(p, off);
+        off += p.byteLength;
+      }
+      return buf;
+    };
+
+    const actionItem = concatAll(
+      new Uint8Array([0xa3]),
+      encodeCborText("action"),
+      encodeCborText("c2pa.created"),
+      encodeCborText("digitalSourceType"),
+      encodeCborText("http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"),
+      encodeCborText("when"),
+      encodeCborText("2026-12-01T09:42:00Z"),
+    );
+    const cborMap = concatAll(
+      new Uint8Array([0xa2]),
+      encodeCborText("claim_generator"),
+      encodeCborText("ChatGPT 4o"),
+      encodeCborText("actions"),
+      new Uint8Array([0x81]),
+      actionItem,
     );
     const orgDer = new Uint8Array([
       0x06,
@@ -47,15 +83,9 @@ describe("C2PA caBX/APP11 & ExtendedXMP Photoshop history extraction", () => {
       0x06,
       ...new TextEncoder().encode("OpenAI"),
     ]);
-    const cborPayload = new Uint8Array(cborText.byteLength + orgDer.byteLength);
-    cborPayload.set(cborText, 0);
-    cborPayload.set(orgDer, cborText.byteLength);
-    const cbor = makeJumbBox("cbor", cborPayload);
-
-    const inner = new Uint8Array(jumd.byteLength + cbor.byteLength);
-    inner.set(jumd, 0);
-    inner.set(cbor, jumd.byteLength);
-    const jumb = makeJumbBox("jumb", inner);
+    const cbor = makeJumbBox("cbor", cborMap);
+    const sigBox = makeJumbBox("c2cs", orgDer);
+    const jumb = makeJumbBox("jumb", concatAll(jumd, cbor, sigBox));
 
     const pngSig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
     const ihdr = makePngChunk("IHDR", new Uint8Array([0, 0, 4, 0, 0, 0, 6, 0, 8, 6, 0, 0, 0]));

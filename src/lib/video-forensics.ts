@@ -477,6 +477,36 @@ function parseIsoBmffVideo(bytes: Uint8Array, extractXmpFn: (b: Uint8Array) => X
                               value: friendly,
                               category: "Camera & Codec",
                             });
+                            // Extract H.264 Profile & Level from child avcC box inside VisualSampleEntry
+                            if (stblChild.end - (stblChild.start + stblChild.headerSize) > 94) {
+                              const avccIdx = readIsoBoxes(
+                                bytes,
+                                stblChild.start + stblChild.headerSize + 94,
+                                stblChild.end,
+                              ).find((b) => b.type === "avcC");
+                              if (avccIdx && avccIdx.size >= avccIdx.headerSize + 4) {
+                                const ap = avccIdx.start + avccIdx.headerSize;
+                                const profileIdc = bytes[ap + 1] ?? 0;
+                                const levelIdc = bytes[ap + 3] ?? 0;
+                                const profName =
+                                  profileIdc === 66
+                                    ? "Baseline"
+                                    : profileIdc === 77
+                                      ? "Main"
+                                      : profileIdc === 100
+                                        ? "High"
+                                        : profileIdc === 110
+                                          ? "High 10"
+                                          : `Profile ${profileIdc}`;
+                                if (profileIdc > 0 && levelIdc > 0) {
+                                  tags.push({
+                                    key: "H.264 Profile & Level",
+                                    value: `${profName} @ L${(levelIdc / 10).toFixed(1)}`,
+                                    category: "Camera & Codec",
+                                  });
+                                }
+                              }
+                            }
                           } else if (handlerType === "soun") {
                             audioCodec = friendly;
                             tags.push({
@@ -726,6 +756,51 @@ async function probeVideoVisuals(file: Blob): Promise<{
   }
 }
 
+function parseEbmlTags(bytes: Uint8Array): ImageTagEntry[] {
+  const tags: ImageTagEntry[] = [];
+  const head = new TextDecoder("latin1").decode(bytes.subarray(0, Math.min(bytes.length, 64_000)));
+  if (/\bwebm\b/i.test(head))
+    tags.push({ key: "EBML DocType", value: "webm", category: "Container" });
+  else if (/\bmatroska\b/i.test(head))
+    tags.push({ key: "EBML DocType", value: "matroska", category: "Container" });
+
+  // Scan EBML Info/Track element IDs: MuxingApp (4D 80), WritingApp (57 41), CodecID (86)
+  for (let i = 0; i + 4 < Math.min(bytes.length, 64_000); i += 1) {
+    if (bytes[i] === 0x4d && bytes[i + 1] === 0x80) {
+      const vLen = (bytes[i + 2] ?? 0) & 0x7f;
+      if (vLen > 1 && vLen < 80 && i + 3 + vLen <= bytes.length) {
+        const val = new TextDecoder("utf-8", { fatal: false })
+          .decode(bytes.subarray(i + 3, i + 3 + vLen))
+          .replace(/[^\x20-\x7E]/g, "")
+          .trim();
+        if (val) tags.push({ key: "Muxing App", value: val, category: "Device & editing" });
+      }
+    } else if (bytes[i] === 0x57 && bytes[i + 1] === 0x41) {
+      const vLen = (bytes[i + 2] ?? 0) & 0x7f;
+      if (vLen > 1 && vLen < 80 && i + 3 + vLen <= bytes.length) {
+        const val = new TextDecoder("utf-8", { fatal: false })
+          .decode(bytes.subarray(i + 3, i + 3 + vLen))
+          .replace(/[^\x20-\x7E]/g, "")
+          .trim();
+        if (val) tags.push({ key: "Writing App", value: val, category: "Device & editing" });
+      }
+    } else if (bytes[i] === 0x86 && i > 0) {
+      const vLen = (bytes[i + 1] ?? 0) & 0x7f;
+      if (vLen >= 3 && vLen < 24 && i + 2 + vLen <= bytes.length) {
+        const val = new TextDecoder("latin1").decode(bytes.subarray(i + 2, i + 2 + vLen));
+        if (/^[VA]_[A-Z0-9_/]+$/.test(val)) {
+          tags.push({
+            key: val.startsWith("V_") ? "Video Codec" : "Audio Codec",
+            value: val,
+            category: "Camera & Codec",
+          });
+        }
+      }
+    }
+  }
+  return tags;
+}
+
 export async function analyzeVideoFile(
   file: Blob,
   filename: string,
@@ -740,6 +815,7 @@ export async function analyzeVideoFile(
 
   const isIso = format === "MP4" || format === "MOV" || format === "M4V";
   const parsedIso = isIso ? parseIsoBmffVideo(bytes, extractXmpFn) : null;
+  const ebmlTags = format === "WebM" || format === "MKV" ? parseEbmlTags(bytes) : [];
   const visuals = await probeVideoVisuals(file);
 
   const finalWidth = visuals.width > 0 ? visuals.width : (parsedIso?.width ?? 0);
@@ -754,7 +830,7 @@ export async function analyzeVideoFile(
         ? `${Math.round(bitrateBps / 1000)} kbps`
         : "Unavailable";
 
-  const tags: ImageTagEntry[] = [...(parsedIso?.tags ?? [])];
+  const tags: ImageTagEntry[] = [...(parsedIso?.tags ?? []), ...ebmlTags];
   if (durationSec > 0) {
     tags.push({ key: "Duration", value: formatDuration(durationSec), category: "Camera & Codec" });
   }

@@ -604,22 +604,62 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
       } else if (marker === 0xed && payload.length >= 14) {
         const sig = new TextDecoder("latin1").decode(payload.subarray(0, 14));
         if (sig.startsWith("Photoshop 3.0")) {
-          let irbCount = 0;
+          const irbIds: string[] = [];
+          const iptcLabels: Record<number, { label: string; category: string }> = {
+            5: { label: "IPTC ObjectName", category: "General Metadata" },
+            25: { label: "IPTC Keywords", category: "General Metadata" },
+            55: { label: "IPTC DateCreated", category: "Dates & times" },
+            60: { label: "IPTC TimeCreated", category: "Dates & times" },
+            80: { label: "IPTC By-line (Author)", category: "Device & editing" },
+            90: { label: "IPTC City", category: "GPS location" },
+            101: { label: "IPTC Country", category: "GPS location" },
+            105: { label: "IPTC Headline", category: "General Metadata" },
+            110: { label: "IPTC Credit", category: "Device & editing" },
+            115: { label: "IPTC Source", category: "Device & editing" },
+            116: { label: "IPTC CopyrightNotice", category: "Device & editing" },
+            120: { label: "IPTC Caption", category: "General Metadata" },
+          };
           let pos = 14;
           while (pos + 12 <= payload.length) {
             if (new TextDecoder("latin1").decode(payload.subarray(pos, pos + 4)) !== "8BIM") break;
-            irbCount += 1;
+            const resId = ((payload[pos + 4] ?? 0) << 8) | (payload[pos + 5] ?? 0);
+            irbIds.push(`0x${resId.toString(16).toUpperCase().padStart(4, "0")}`);
             const nameLen = payload[pos + 6] ?? 0;
             const paddedNameLen = 1 + nameLen + ((1 + nameLen) % 2 === 1 ? 1 : 0);
             const sizePos = pos + 6 + paddedNameLen;
             if (sizePos + 4 > payload.length) break;
             const resSize = readUint32BE(payload, sizePos);
+            const dataStart = sizePos + 4;
+            const dataEnd = Math.min(payload.length, dataStart + resSize);
+
+            if (resId === 0x0404) {
+              // Decode raw IPTC-NAA 0x1C 0x02 <dataset> <len> records
+              let iPos = dataStart;
+              while (iPos + 5 <= dataEnd) {
+                if (payload[iPos] !== 0x1c || payload[iPos + 1] !== 0x02) {
+                  iPos += 1;
+                  continue;
+                }
+                const dataset = payload[iPos + 2] ?? 0;
+                const dLen = ((payload[iPos + 3] ?? 0) << 8) | (payload[iPos + 4] ?? 0);
+                if (iPos + 5 + dLen > dataEnd) break;
+                const rawVal = new TextDecoder("utf-8", { fatal: false })
+                  .decode(payload.subarray(iPos + 5, iPos + 5 + dLen))
+                  .replace(/\0/g, "")
+                  .trim();
+                const spec = iptcLabels[dataset];
+                if (spec && rawVal) {
+                  textEntries.push({ key: spec.label, value: rawVal, category: spec.category });
+                }
+                iPos += 5 + dLen;
+              }
+            }
             const paddedRes = resSize + (resSize % 2);
-            pos = sizePos + 4 + paddedRes;
+            pos = dataStart + paddedRes;
           }
           textEntries.push({
             key: "JPEG APP13 · Photoshop IRB",
-            value: `Photoshop 3.0 (${irbCount} 8BIM resource block${irbCount === 1 ? "" : "s"})`,
+            value: `Photoshop 3.0 (${irbIds.length} 8BIM blocks: ${irbIds.slice(0, 8).join(", ")})`,
             category: "Device & editing",
           });
         }
@@ -1483,7 +1523,23 @@ export async function analyzeImage(
       sanitize: true,
     })) as Record<string, unknown> | null;
   } catch {
-    metadataError = true;
+    try {
+      // Fallback: isolate TIFF/EXIF/GPS/IPTC if ICC/ExtendedXMP triggers a parser exception
+      metadata = (await exifr.parse(bytes, {
+        tiff: true,
+        exif: true,
+        gps: true,
+        iptc: true,
+        xmp: false,
+        icc: false,
+        translateKeys: true,
+        translateValues: true,
+        reviveValues: true,
+      })) as Record<string, unknown> | null;
+      metadataError = true;
+    } catch {
+      metadataError = true;
+    }
   }
 
   const xmpForensics = extractXmpForensics(bytes);
