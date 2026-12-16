@@ -524,6 +524,126 @@ type ContainerDetails = {
   trailingBytes: number;
 };
 
+function parseIccProfileBytes(
+  icc: Uint8Array,
+): Array<{ key: string; value: string; category: string }> {
+  const entries: Array<{ key: string; value: string; category: string }> = [];
+  if (icc.length < 132) return entries;
+  const acsp = String.fromCharCode(icc[36] ?? 0, icc[37] ?? 0, icc[38] ?? 0, icc[39] ?? 0);
+  if (acsp !== "acsp") return entries;
+
+  const verMajor = icc[8] ?? 0;
+  const verMinor = ((icc[9] ?? 0) >> 4) & 0x0f;
+  const colorSpace = String.fromCharCode(
+    icc[16] ?? 0,
+    icc[17] ?? 0,
+    icc[18] ?? 0,
+    icc[19] ?? 0,
+  ).trim();
+  const creatorCode = String.fromCharCode(
+    icc[80] ?? 0,
+    icc[81] ?? 0,
+    icc[82] ?? 0,
+    icc[83] ?? 0,
+  ).trim();
+  const intentIdx = readUint32BE(icc, 64);
+  const intents = [
+    "Perceptual",
+    "Media-relative colorimetric",
+    "Saturation",
+    "ICC-absolute colorimetric",
+  ];
+
+  entries.push({
+    key: "ICC Profile Version",
+    value: `${verMajor}.${verMinor}`,
+    category: "Color profile",
+  });
+  if (colorSpace)
+    entries.push({ key: "ICC Color Space", value: colorSpace, category: "Color profile" });
+  if (intents[intentIdx])
+    entries.push({
+      key: "ICC Rendering Intent",
+      value: intents[intentIdx] ?? "",
+      category: "Color profile",
+    });
+  if (creatorCode && /^[A-Za-z0-9]{2,4}$/.test(creatorCode)) {
+    const friendlyCreator =
+      creatorCode === "GOOG"
+        ? "Google Inc. (GOOG)"
+        : creatorCode === "ADBE"
+          ? "Adobe Systems (ADBE)"
+          : creatorCode === "APPL"
+            ? "Apple Inc. (APPL)"
+            : creatorCode === "MSFT"
+              ? "Microsoft (MSFT)"
+              : creatorCode;
+    entries.push({ key: "ICC Profile Creator", value: friendlyCreator, category: "Color profile" });
+  }
+
+  const yr = ((icc[24] ?? 0) << 8) | (icc[25] ?? 0);
+  const mo = ((icc[26] ?? 0) << 8) | (icc[27] ?? 0);
+  const dy = ((icc[28] ?? 0) << 8) | (icc[29] ?? 0);
+  if (yr >= 1990 && yr <= 2100 && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
+    entries.push({
+      key: "ICC ProfileDateTime",
+      value: `${yr}-${String(mo).padStart(2, "0")}-${String(dy).padStart(2, "0")}`,
+      category: "Color profile",
+    });
+  }
+
+  const tagCount = Math.min(64, readUint32BE(icc, 128));
+  for (let i = 0; i < tagCount; i += 1) {
+    const tOff = 132 + i * 12;
+    if (tOff + 12 > icc.length) break;
+    const sig = String.fromCharCode(
+      icc[tOff] ?? 0,
+      icc[tOff + 1] ?? 0,
+      icc[tOff + 2] ?? 0,
+      icc[tOff + 3] ?? 0,
+    );
+    const dOff = readUint32BE(icc, tOff + 4);
+    const dSize = readUint32BE(icc, tOff + 8);
+    if (
+      (sig === "desc" || sig === "cprt") &&
+      dOff + 12 <= icc.length &&
+      dOff + dSize <= icc.length
+    ) {
+      const tagType = String.fromCharCode(
+        icc[dOff] ?? 0,
+        icc[dOff + 1] ?? 0,
+        icc[dOff + 2] ?? 0,
+        icc[dOff + 3] ?? 0,
+      );
+      let decoded = "";
+      if (tagType === "mluc" && dOff + 28 <= icc.length) {
+        const strLen = readUint32BE(icc, dOff + 20);
+        const strOff = readUint32BE(icc, dOff + 24);
+        if (dOff + strOff + strLen <= icc.length && strLen > 0) {
+          decoded = new TextDecoder("utf-16be", { fatal: false })
+            .decode(icc.subarray(dOff + strOff, dOff + strOff + strLen))
+            .replace(/[^A-Za-z0-9 .,:()_-]/g, "")
+            .trim();
+        }
+      } else if ((tagType === "desc" || tagType === "text") && dOff + 12 < icc.length) {
+        const start = tagType === "desc" ? dOff + 12 : dOff + 8;
+        decoded = new TextDecoder("latin1")
+          .decode(icc.subarray(start, Math.min(icc.length, dOff + dSize)))
+          .replace(/[^A-Za-z0-9 .,:()_-]/g, "")
+          .trim();
+      }
+      if (decoded) {
+        entries.push({
+          key: sig === "desc" ? "ICC Profile Description" : "ICC Profile Copyright",
+          value: decoded,
+          category: "Color profile",
+        });
+      }
+    }
+  }
+  return entries;
+}
+
 export function extractContainerDetails(bytes: Uint8Array, format: string): ContainerDetails {
   let dpi = "Not specified";
   let bitDepth = "Standard";
@@ -834,16 +954,37 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
     }
   } else if (format === "WebP" && bytes.length >= 12) {
     let offset = 12;
+    let anmfCount = 0;
     while (offset + 8 <= bytes.length) {
       const fourCC = String.fromCharCode(...bytes.slice(offset, offset + 4));
       const length = readUint32LE(bytes, offset + 4);
       if (offset + 8 + length > bytes.length) break;
-      if (fourCC === "VP8 ") encoding = "WebP Lossy (VP8)";
-      else if (fourCC === "VP8L") {
+      const payload = bytes.subarray(offset + 8, offset + 8 + length);
+
+      if (fourCC === "VP8 ") {
+        encoding = "WebP Lossy (VP8)";
+        if (
+          payload.length >= 10 &&
+          payload[3] === 0x9d &&
+          payload[4] === 0x01 &&
+          payload[5] === 0x2a
+        ) {
+          const frameW = ((payload[6] ?? 0) | ((payload[7] ?? 0) << 8)) & 0x3fff;
+          const frameH = ((payload[8] ?? 0) | ((payload[9] ?? 0) << 8)) & 0x3fff;
+          if (frameW > 0 && frameH > 0) {
+            const bpp = ((bytes.length * 8) / (frameW * frameH)).toFixed(2);
+            textEntries.push({
+              key: "WebP VP8 Density",
+              value: `${bpp} bits/pixel (${frameW} × ${frameH})`,
+              category: "Container",
+            });
+          }
+        }
+      } else if (fourCC === "VP8L") {
         encoding = "WebP Lossless (VP8L)";
         bitDepth = "8-bit RGBA";
       } else if (fourCC === "VP8X" && length >= 1) {
-        const flags = bytes[offset + 8] ?? 0;
+        const flags = payload[0] ?? 0;
         const features: string[] = [];
         if (flags & 0x10) features.push("Alpha");
         if (flags & 0x02) features.push("Animation");
@@ -857,8 +998,31 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
             category: "Container",
           });
         }
+      } else if (fourCC === "ICCP") {
+        textEntries.push(...parseIccProfileBytes(payload));
+      } else if (fourCC === "ANMF") {
+        anmfCount += 1;
+      } else if (fourCC === "EXIF") {
+        textEntries.push({
+          key: "WebP EXIF Block",
+          value: `${formatBytes(length)} raw EXIF block`,
+          category: "Container",
+        });
+      } else if (fourCC === "XMP ") {
+        textEntries.push({
+          key: "WebP XMP Block",
+          value: `${formatBytes(length)} embedded XMP packet`,
+          category: "Container",
+        });
       }
       offset += length + (length % 2) + 8;
+    }
+    if (anmfCount > 0) {
+      textEntries.push({
+        key: "WebP Animation Frames",
+        value: `${anmfCount} frame(s)`,
+        category: "Container",
+      });
     }
   }
 
@@ -1757,6 +1921,34 @@ export async function analyzeImage(
       },
     );
   }
+  const exifSection = sections.find((section) => section.title === "EXIF & camera");
+  if (exifSection && exifSection.values.length === 0) {
+    exifSection.values.push({
+      label: "Camera EXIF",
+      value: "No camera, lens, or exposure tags embedded (or stripped prior to export)",
+    });
+  }
+  const datesSection = sections.find((section) => section.title === "Dates & times");
+  if (datesSection && datesSection.values.length === 0) {
+    datesSection.values.push({
+      label: "Capture / edit dates",
+      value: "No capture or modification timestamp embedded in file",
+    });
+  }
+  const gpsSection = sections.find((section) => section.title === "GPS location");
+  if (gpsSection && gpsSection.values.length === 0) {
+    gpsSection.values.push({
+      label: "Coordinates",
+      value: "No GPS coordinates or location metadata embedded",
+    });
+  }
+  const deviceSection = sections.find((section) => section.title === "Device & editing");
+  if (deviceSection && deviceSection.values.length === 0) {
+    deviceSection.values.push({
+      label: "Device & software",
+      value: "No device, software, creator, or document ID tags retained",
+    });
+  }
   const fingerprint = sections.find((section) => section.title === "Image fingerprints");
   if (fingerprint?.values[1]) fingerprint.values[1].value = colors.differenceHash;
   const signature = sections.find((section) => section.title === "Signatures & provenance");
@@ -1778,7 +1970,8 @@ export async function analyzeImage(
   if (ai && ai.values.length === 0) {
     ai.values.push({
       label: "Embedded indicators",
-      value: "No recognized AI/C2PA tags found · this cannot determine how an image was made",
+      value:
+        "No XMP/C2PA/PNG prompt tags embedded · stripped web downloads & invisible pixel watermarks (e.g. SynthID) cannot reveal deleted generator tags",
     });
   }
   const visible = sections.find((section) => section.title === "Visible content");

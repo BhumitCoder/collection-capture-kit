@@ -467,4 +467,54 @@ describe("image file inspection helpers", () => {
     expect(details.jpegQuality).toContain("%");
     expect(details.trailingBytes).toBe(3);
   });
+
+  it("extracts binary ICCP profile creator/date/space inside WebP & provides factual notes when tags were stripped", async () => {
+    const icc = new Uint8Array(144);
+    icc[8] = 4; // ICC 4.0
+    icc.set(new TextEncoder().encode("RGB "), 16);
+    new DataView(icc.buffer).setUint16(24, 2016, false);
+    new DataView(icc.buffer).setUint16(26, 3, false);
+    new DataView(icc.buffer).setUint16(28, 15, false);
+    icc.set(new TextEncoder().encode("acsp"), 36);
+    icc.set(new TextEncoder().encode("GOOG"), 80);
+
+    const vp8xChunk = new Uint8Array([
+      0x56, 0x50, 0x38, 0x58, 10, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    const iccpHdr = new Uint8Array(8 + icc.byteLength);
+    iccpHdr.set(new TextEncoder().encode("ICCP"), 0);
+    new DataView(iccpHdr.buffer).setUint32(4, icc.byteLength, true);
+    iccpHdr.set(icc, 8);
+    const vp8Chunk = new Uint8Array([
+      0x56, 0x50, 0x38, 0x20, 10, 0, 0, 0, 0, 0, 0, 0x9d, 0x01, 0x2a, 0, 4, 0, 4,
+    ]);
+
+    const bodyLen = vp8xChunk.byteLength + iccpHdr.byteLength + vp8Chunk.byteLength;
+    const webp = new Uint8Array(12 + bodyLen);
+    webp.set(new TextEncoder().encode("RIFF"), 0);
+    new DataView(webp.buffer).setUint32(4, 4 + bodyLen, true);
+    webp.set(new TextEncoder().encode("WEBP"), 8);
+    webp.set(vp8xChunk, 12);
+    webp.set(iccpHdr, 12 + vp8xChunk.byteLength);
+    webp.set(vp8Chunk, 12 + vp8xChunk.byteLength + iccpHdr.byteLength);
+
+    const details = extractContainerDetails(webp, "WebP");
+    expect(details.textEntries).toContainEqual({
+      key: "ICC Profile Creator",
+      value: "Google Inc. (GOOG)",
+      category: "Color profile",
+    });
+    expect(details.textEntries).toContainEqual({
+      key: "ICC ProfileDateTime",
+      value: "2016-03-15",
+      category: "Color profile",
+    });
+
+    const report = await analyzeImage(new Blob([webp], { type: "image/webp" }), "image.webp");
+    expect(report.sections.find((s) => s.title === "Color profile")?.values.length).toBeGreaterThan(
+      2,
+    );
+    expect(report.sections.find((s) => s.title === "EXIF & camera")?.values.length).toBe(1);
+    expect(report.sections.find((s) => s.title === "Dates & times")?.values.length).toBe(1);
+  });
 });
