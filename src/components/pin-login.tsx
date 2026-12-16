@@ -95,7 +95,7 @@ export function PinLogin({ onUnlock }: PinLoginProps) {
               setError("");
               setPin(cleaned);
             }}
-            placeholder="Enter PIN (default 9652)"
+            placeholder="Enter Access PIN"
             aria-label="Enter Access PIN"
             className="pin-text-input"
           />

@@ -85,12 +85,18 @@ export type ImageInspectorProps = {
 };
 
 const IMAGE_EXTENSION_PATTERN = /\.(jpe?g|png|webp|gif|avif|bmp|tiff?|svg|heic|heif)$/i;
+const VIDEO_EXTENSION_PATTERN = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
 const INSPECTION_HISTORY_STORAGE_KEY = "studio-vault-inspection-history";
 const MAX_SAVED_HISTORY = 20;
 
 function isLikelyImageFile(file: File): boolean {
-  if (file.type.startsWith("image/")) return true;
-  if (!file.type && IMAGE_EXTENSION_PATTERN.test(file.name)) return true;
+  if (file.type.startsWith("image/") || file.type.startsWith("video/")) return true;
+  if (
+    !file.type &&
+    (IMAGE_EXTENSION_PATTERN.test(file.name) || VIDEO_EXTENSION_PATTERN.test(file.name))
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -296,13 +302,15 @@ export function ImageInspector({
 
   const inspectFiles = async (fileList: FileList | File[] | null) => {
     const files = Array.from(fileList ?? []);
-    const imageFiles = files.filter(isLikelyImageFile);
-    setUploadError(files.length > imageFiles.length ? "Only image files can be inspected." : "");
+    const mediaFiles = files.filter(isLikelyImageFile);
+    setUploadError(
+      files.length > mediaFiles.length ? "Only image or video files can be inspected." : "",
+    );
     setFetchStatus("");
-    if (imageFiles.length === 0) return;
+    if (mediaFiles.length === 0) return;
 
     await runInspectionBatch(
-      imageFiles.map((file) => ({
+      mediaFiles.map((file) => ({
         blob: file,
         filename: file.name,
         lastModified: file.lastModified,
@@ -372,11 +380,11 @@ export function ImageInspector({
       try {
         const detail = await fetchProductDetail(storeOrigin, productHandle, controller.signal);
         if (controller.signal.aborted) return;
-        const imageAssets = getProductAssets(detail, storeOrigin).filter(
-          (asset) => asset.kind === "image",
+        const mediaAssets = getProductAssets(detail, storeOrigin).filter(
+          (asset) => asset.kind === "image" || asset.kind === "video",
         );
-        if (imageAssets.length === 0) {
-          throw new Error("No downloadable product images were found for this item.");
+        if (mediaAssets.length === 0) {
+          throw new Error("No downloadable product images or videos were found for this item.");
         }
 
         const fetchedItems: Array<{
@@ -386,19 +394,19 @@ export function ImageInspector({
           sourceUrl?: string;
         }> = [];
 
-        for (const [index, asset] of imageAssets.entries()) {
+        for (const [index, asset] of mediaAssets.entries()) {
           if (controller.signal.aborted) return;
-          setFetchStatus(`Fetching ${detail.title} · Image ${index + 1} of ${imageAssets.length}…`);
+          setFetchStatus(`Fetching ${detail.title} · Asset ${index + 1} of ${mediaAssets.length}…`);
           try {
             const fetched = await fetchImageForInspection(asset.url, controller.signal);
             fetchedItems.push({
               blob: fetched.blob,
-              filename: `${detail.handle}-${String(index + 1).padStart(2, "0")}.${fetched.filename.split(".").pop() ?? "jpg"}`,
+              filename: `${detail.handle}-${String(index + 1).padStart(2, "0")}.${fetched.filename.split(".").pop() ?? (asset.kind === "video" ? "mp4" : "jpg")}`,
               sourceLabel: `Shopify · ${detail.title}`,
               sourceUrl: fetched.resolvedUrl,
             });
           } catch {
-            // Skip unreachable image asset and continue with remaining gallery images.
+            // Skip unreachable asset and continue with remaining gallery media.
           }
         }
 
@@ -780,10 +788,11 @@ export function ImageInspector({
     >
       <div className="dashboard-page-head">
         <div>
-          <h1>Image details &amp; clean copies</h1>
+          <h1>Image &amp; video details · clean copies</h1>
           <p>
-            Fetch an image URL or drop local photos to inspect full A–Z metadata, editing history,
-            color profiles, compare pairs, and download PDF reports or clean copies.
+            Fetch an image or video URL or drop local files to inspect full A–Z EXIF, XMP, DQT
+            quality, QuickTime/MP4 atoms, editing history, color profiles, and export clean copies
+            or PDF reports.
           </p>
         </div>
         <div className="dashboard-head-actions">
@@ -791,9 +800,9 @@ export function ImageInspector({
             ref={inputRef}
             className="sr-only"
             type="file"
-            accept="image/*"
+            accept="image/*,video/*"
             multiple
-            aria-label="Choose images to inspect"
+            aria-label="Choose images or videos to inspect"
             onChange={(event) => {
               void inspectFiles(event.currentTarget.files);
               event.currentTarget.value = "";
@@ -1219,11 +1228,22 @@ export function ImageInspector({
               return (
                 <article className="inspected-image saas-card" key={entry.id}>
                   <div className="inspected-image-head">
-                    <img
-                      className="inspected-preview"
-                      src={entry.previewUrl}
-                      alt={`Preview of ${entry.filename}`}
-                    />
+                    {report?.mediaKind === "video" || entry.file.type.startsWith("video/") ? (
+                      <video
+                        className="inspected-preview"
+                        src={entry.previewUrl}
+                        controls
+                        muted
+                        playsInline
+                        aria-label={`Preview of ${entry.filename}`}
+                      />
+                    ) : (
+                      <img
+                        className="inspected-preview"
+                        src={entry.previewUrl}
+                        alt={`Preview of ${entry.filename}`}
+                      />
+                    )}
                     <div className="inspected-file-info">
                       <div className="eyebrow">
                         {report?.format ?? (entry.file.type || "IMAGE FILE")}

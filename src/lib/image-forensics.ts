@@ -1,3 +1,10 @@
+import {
+  analyzeVideoFile,
+  detectVideoFormat,
+  stripVideoContainerMetadata,
+  videoMimeTypeFromFormat,
+} from "@/lib/video-forensics";
+
 export type ImageDataSection = {
   title: string;
   note?: string;
@@ -26,6 +33,7 @@ export type ImagePaletteColor = {
 };
 
 export type ImageAuditReport = {
+  mediaKind?: "image" | "video" | undefined;
   filename: string;
   format: string;
   mimeType: string;
@@ -258,20 +266,51 @@ export function extractXmpForensics(bytes: Uint8Array): XmpForensics {
   const historyTimeline: ImageHistoryEvent[] = [];
 
   if (bytes.length === 0) return { fields, historyTimeline };
-  // Decode raw bytes conservatively using latin1/utf-8 scan to locate embedded XMP packet.
+  // Concatenate all embedded XMP / ExtendedXMP packets in the container.
   const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-  const startMatch = text.match(/<(?:x:xmpmeta|rdf:RDF)\b/i);
-  if (!startMatch || startMatch.index === undefined) {
+  const packetMatches = [...text.matchAll(/<rdf:RDF\b[^>]*>[\s\S]*?<\/rdf:RDF>/gi)];
+  const fallbackMatch =
+    packetMatches.length === 0 ? text.match(/<(?:x:xmpmeta|rdf:RDF)\b[\s\S]{0,256000}/i) : null;
+  const xmp =
+    packetMatches.length > 0
+      ? packetMatches.map((m) => m[0]).join("\n")
+      : (fallbackMatch?.[0] ?? "");
+  if (!xmp) {
     return { fields, historyTimeline };
   }
-  const endTag = startMatch[0].toLowerCase().includes("x:xmpmeta") ? "</x:xmpmeta>" : "</rdf:RDF>";
-  const endIdx = text.indexOf(endTag, startMatch.index);
-  const xmp =
-    endIdx > startMatch.index
-      ? text.slice(startMatch.index, endIdx + endTag.length)
-      : text.slice(startMatch.index, Math.min(text.length, startMatch.index + 256_000));
 
-  const xmpTagNames = [
+  const seenKeys = new Set<string>();
+  const pushField = (key: string, value: string | undefined) => {
+    const cleaned = value?.trim();
+    if (!cleaned || seenKeys.has(key.toLowerCase())) return;
+    seenKeys.add(key.toLowerCase());
+    fields.push({ key, value: cleaned });
+  };
+
+  // Format <xmpMM:DerivedFrom ... /> nicely when present
+  const derivedMatch = xmp.match(
+    /<xmpMM:DerivedFrom\b([^>]*)(?:\/>|>([\s\S]*?)<\/xmpMM:DerivedFrom>)/i,
+  );
+  if (derivedMatch) {
+    const dAttrs = derivedMatch[1] ?? "";
+    const dBody = derivedMatch[2] ?? "";
+    const inst =
+      readXmlAttribute(dAttrs, "stRef:instanceID") ?? readXmlElementText(dBody, "stRef:instanceID");
+    const doc =
+      readXmlAttribute(dAttrs, "stRef:documentID") ?? readXmlElementText(dBody, "stRef:documentID");
+    const orig =
+      readXmlAttribute(dAttrs, "stRef:originalDocumentID") ??
+      readXmlElementText(dBody, "stRef:originalDocumentID");
+    const parts = [
+      inst ? `instanceID: ${inst}` : "",
+      doc ? `documentID: ${doc}` : "",
+      orig ? `originalDocumentID: ${orig}` : "",
+    ].filter(Boolean);
+    if (parts.length > 0) pushField("xmpMM:DerivedFrom", parts.join(" · "));
+  }
+
+  // Extract priority XMP tags first
+  const priorityXmpTags = [
     "xmp:CreatorTool",
     "xmp:CreateDate",
     "xmp:ModifyDate",
@@ -279,7 +318,6 @@ export function extractXmpForensics(bytes: Uint8Array): XmpForensics {
     "xmpMM:DocumentID",
     "xmpMM:OriginalDocumentID",
     "xmpMM:InstanceID",
-    "xmpMM:History",
     "photoshop:History",
     "photoshop:Credit",
     "photoshop:Source",
@@ -289,31 +327,43 @@ export function extractXmpForensics(bytes: Uint8Array): XmpForensics {
     "dc:rights",
     "dc:subject",
     "Iptc4xmpExt:DigitalSourceType",
+    "xmpRights:WebStatement",
     "plus:LicensorURL",
   ];
+  for (const tag of priorityXmpTags) {
+    pushField(tag, readXmlElementText(xmp, tag) ?? readXmlAttribute(xmp, tag));
+  }
 
-  for (const tag of xmpTagNames) {
-    if (tag === "xmpMM:History") continue;
-    const elemVal = readXmlElementText(xmp, tag);
-    const attrVal = !elemVal ? readXmlAttribute(xmp, tag) : undefined;
-    const val = elemVal ?? attrVal;
-    if (val) {
-      fields.push({ key: tag, value: val });
+  // Dynamically scan all <rdf:Description ...> attributes & child elements (Camera Raw crs:, aux:, exif:, tiff:, lr:, etc.)
+  const allowedPrefixes =
+    /^(xmp|xmpMM|xmpRights|photoshop|dc|tiff|exif|exifEX|aux|crs|lr|Iptc4xmpCore|Iptc4xmpExt|plus|stRef|c2pa|GIMP|mediapro|dwc):([A-Za-z0-9_]+)$/i;
+  const descAttrRegex = /\s([a-zA-Z0-9]+:[a-zA-Z0-9_]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let attrMatch: RegExpExecArray | null;
+  while ((attrMatch = descAttrRegex.exec(xmp)) !== null) {
+    const key = attrMatch[1] ?? "";
+    const rawVal = attrMatch[2] ?? attrMatch[3] ?? "";
+    if (allowedPrefixes.test(key) && rawVal) {
+      pushField(key, decodeXmlEntities(rawVal));
     }
   }
 
-  // Extract attribute-based xmpMM tags on rdf:Description
-  for (const attr of [
-    "xmp:CreatorTool",
-    "xmpMM:DocumentID",
-    "xmpMM:OriginalDocumentID",
-    "xmpMM:InstanceID",
-    "stRef:documentID",
-    "stRef:originalDocumentID",
-  ]) {
-    if (fields.some((f) => f.key === attr)) continue;
-    const attrVal = readXmlAttribute(xmp, attr);
-    if (attrVal) fields.push({ key: attr, value: attrVal });
+  const elemRegex = /<([a-zA-Z0-9]+:[a-zA-Z0-9_]+)(?:\s[^>]*)?>([\s\S]*?)<\/\1>/g;
+  let elemMatch: RegExpExecArray | null;
+  while ((elemMatch = elemRegex.exec(xmp)) !== null) {
+    const key = elemMatch[1] ?? "";
+    if (
+      key.toLowerCase() === "xmpmm:history" ||
+      key.toLowerCase() === "xmpmm:derivedfrom" ||
+      !allowedPrefixes.test(key)
+    ) {
+      continue;
+    }
+    const rawBody = (elemMatch[2] ?? "")
+      .replace(/<rdf:li\b[^>]*>([\s\S]*?)<\/rdf:li>/gi, (_, item: string) => `${item}, `)
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .replace(/,\s*$/, "");
+    pushField(key, decodeXmlEntities(rawBody));
   }
 
   // Parse chronological <xmpMM:History> <rdf:li ...> entries
@@ -375,12 +425,34 @@ export function extractXmpForensics(bytes: Uint8Array): XmpForensics {
   return { fields, historyTimeline };
 }
 
+const IJG_LUMA_Q50 = [
+  16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56,
+  14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113,
+  92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+];
+
+function estimateJpegQualityFromDqt(table: Uint8Array): number | null {
+  if (table.length < 64) return null;
+  let sumRatio = 0;
+  for (let i = 0; i < 64; i += 1) {
+    const q50 = IJG_LUMA_Q50[i] ?? 16;
+    sumRatio += (table[i] ?? 16) / q50;
+  }
+  const avgScale = (sumRatio / 64) * 100;
+  if (!Number.isFinite(avgScale) || avgScale <= 0) return null;
+  const q = avgScale <= 100 ? (200 - avgScale) / 2 : 5000 / avgScale;
+  return Math.max(1, Math.min(100, Math.round(q)));
+}
+
 type ContainerDetails = {
   dpi: string;
   bitDepth: string;
   encoding: string;
   textEntries: Array<{ key: string; value: string; category: string }>;
   hasC2paBox: boolean;
+  chromaSubsampling: string;
+  jpegQuality: string;
+  trailingBytes: number;
 };
 
 export function extractContainerDetails(bytes: Uint8Array, format: string): ContainerDetails {
@@ -389,6 +461,9 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
   let encoding = format || "Unknown";
   const textEntries: Array<{ key: string; value: string; category: string }> = [];
   let hasC2paBox = false;
+  let chromaSubsampling = "Not applicable";
+  let jpegQuality = "Not applicable";
+  let trailingBytes = 0;
 
   if (format === "JPEG" && bytes[0] === 0xff && bytes[1] === 0xd8) {
     let offset = 2;
@@ -435,6 +510,68 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
         const components = payload[5] ?? 3;
         encoding = marker === 0xc2 ? "JPEG Progressive DCT" : "JPEG Baseline DCT";
         bitDepth = `${precision}-bit per channel (${components} channels)`;
+        if (components === 1) {
+          chromaSubsampling = "Grayscale (1 channel)";
+        } else if (components >= 3 && payload.length >= 9) {
+          const ySampling = payload[7] ?? 0x11;
+          const cbSampling = payload[10] ?? 0x11;
+          const hY = (ySampling >> 4) & 0x0f;
+          const vY = ySampling & 0x0f;
+          const hC = (cbSampling >> 4) & 0x0f;
+          const vC = cbSampling & 0x0f;
+          if (hY === 2 && vY === 2 && hC === 1 && vC === 1) chromaSubsampling = "4:2:0";
+          else if (hY === 2 && vY === 1 && hC === 1 && vC === 1) chromaSubsampling = "4:2:2";
+          else if (hY === 1 && vY === 1 && hC === 1 && vC === 1) chromaSubsampling = "4:4:4";
+          else chromaSubsampling = `${hY}x${vY} / ${hC}x${vC}`;
+        }
+      } else if (marker === 0xdb && payload.length >= 65) {
+        const pqTq = payload[0] ?? 0;
+        const tq = pqTq & 0x0f;
+        const precisionBytes = pqTq >> 4 > 0 ? 2 : 1;
+        if (tq === 0 && precisionBytes === 1 && jpegQuality === "Not applicable") {
+          const est = estimateJpegQualityFromDqt(payload.subarray(1, 65));
+          if (est !== null) jpegQuality = `~${est}% (DQT Luminance)`;
+        }
+      } else if (marker === 0xed && payload.length >= 14) {
+        const sig = new TextDecoder("latin1").decode(payload.subarray(0, 14));
+        if (sig.startsWith("Photoshop 3.0")) {
+          let irbCount = 0;
+          let pos = 14;
+          while (pos + 12 <= payload.length) {
+            if (new TextDecoder("latin1").decode(payload.subarray(pos, pos + 4)) !== "8BIM") break;
+            irbCount += 1;
+            const nameLen = payload[pos + 6] ?? 0;
+            const paddedNameLen = 1 + nameLen + ((1 + nameLen) % 2 === 1 ? 1 : 0);
+            const sizePos = pos + 6 + paddedNameLen;
+            if (sizePos + 4 > payload.length) break;
+            const resSize = readUint32BE(payload, sizePos);
+            const paddedRes = resSize + (resSize % 2);
+            pos = sizePos + 4 + paddedRes;
+          }
+          textEntries.push({
+            key: "JPEG APP13 · Photoshop IRB",
+            value: `Photoshop 3.0 (${irbCount} 8BIM resource block${irbCount === 1 ? "" : "s"})`,
+            category: "Device & editing",
+          });
+        }
+      } else if (marker === 0xee && payload.length >= 12) {
+        const sig = new TextDecoder("latin1").decode(payload.subarray(0, 5));
+        if (sig === "Adobe") {
+          const transform = payload[11] ?? 0;
+          const modeName =
+            transform === 0
+              ? "RGB/CMYK"
+              : transform === 1
+                ? "YCbCr"
+                : transform === 2
+                  ? "YCCK"
+                  : String(transform);
+          textEntries.push({
+            key: "JPEG APP14 · Adobe Transform",
+            value: `Adobe DCT (${modeName})`,
+            category: "Color profile",
+          });
+        }
       } else if (marker === 0xfe && payload.length > 0) {
         const commentText = new TextDecoder("utf-8", { fatal: false })
           .decode(payload)
@@ -453,6 +590,13 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
         );
         if (/jumb|c2pa/i.test(sig)) hasC2paBox = true;
       } else if (marker === 0xda) {
+        const scanStart = offset + segmentLength;
+        for (let i = scanStart; i + 1 < bytes.length; i += 1) {
+          if (bytes[i] === 0xff && bytes[i + 1] === 0xd9) {
+            trailingBytes = Math.max(0, bytes.length - (i + 2));
+            break;
+          }
+        }
         break;
       }
       offset += segmentLength;
@@ -535,7 +679,46 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
           value: `${year}-${month}-${day} ${hour}:${min}:${sec} UTC`,
           category: "Dates & times",
         });
+      } else if (type === "sRGB" && payload.length >= 1) {
+        const intents = [
+          "Perceptual",
+          "Relative colorimetric",
+          "Saturation",
+          "Absolute colorimetric",
+        ];
+        textEntries.push({
+          key: "PNG sRGB Rendering Intent",
+          value: intents[payload[0] ?? 0] ?? `Intent ${payload[0]}`,
+          category: "Color profile",
+        });
+      } else if (type === "iCCP" && payload.length > 2) {
+        const nullIdx = payload.indexOf(0);
+        if (nullIdx > 0) {
+          const profileName = new TextDecoder("latin1").decode(payload.subarray(0, nullIdx)).trim();
+          if (profileName) {
+            textEntries.push({
+              key: "PNG iCCP · ICC Profile",
+              value: profileName,
+              category: "Color profile",
+            });
+          }
+        }
+      } else if (type === "gAMA" && payload.length >= 4) {
+        const gamma = readUint32BE(payload, 0) / 100_000;
+        textEntries.push({
+          key: "PNG gAMA",
+          value: `${gamma.toFixed(4)}`,
+          category: "Color profile",
+        });
+      } else if (type === "acTL" && payload.length >= 8) {
+        const numFrames = readUint32BE(payload, 0);
+        textEntries.push({
+          key: "APNG Animation Frames",
+          value: `${numFrames} frame(s)`,
+          category: "Container",
+        });
       } else if (type === "IEND") {
+        trailingBytes = Math.max(0, bytes.length - (offset + 12 + length));
         break;
       }
       offset += length + 12;
@@ -570,11 +753,27 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
     }
   }
 
-  return { dpi, bitDepth, encoding, textEntries, hasC2paBox };
+  return {
+    dpi,
+    bitDepth,
+    encoding,
+    textEntries,
+    hasC2paBox,
+    chromaSubsampling,
+    jpegQuality,
+    trailingBytes,
+  };
 }
 
 function classifyTagCategory(key: string): string {
   if (/gps|latitude|longitude|altitude|direction/i.test(key)) return "GPS location";
+  if (
+    /color.?space|icc|profile|gamma|chromaticity|white.?point|rendering.?intent|adobe transform/i.test(
+      key,
+    )
+  ) {
+    return "Color profile";
+  }
   if (/date|time|subsec/i.test(key)) return "Dates & times";
   if (
     /history|software|firmware|creator|artist|modify|export|derived|document.?id|instance.?id|hostcomputer|processing/i.test(
@@ -724,8 +923,10 @@ function makeSections(
     },
     {
       title: "Dates & times",
-      note: "All embedded capture, creation and modification dates",
-      values: has(/date|time|subsec/i),
+      note: "Embedded photo capture, creation and modification dates (excluding ICC profile dates)",
+      values: combinedEntries
+        .filter(({ label }) => /date|time|subsec/i.test(label) && !/profile/i.test(label))
+        .map(({ label, value }) => ({ label, value })),
     },
     {
       title: "GPS location",
@@ -764,15 +965,30 @@ function makeSections(
     },
     {
       title: "Color profile",
-      note: "Color-space tags, bit depth and ICC profile indicators",
-      values: has(/color.?space|icc|profile|gamma|chromaticity|white.?point|renderingintent/i),
+      note: "Color-space tags, ICC profile dates/creators and rendering intent",
+      values: has(
+        /color.?space|icc|profile|gamma|chromaticity|white.?point|rendering.?intent|adobe transform/i,
+      ),
     },
     {
       title: "Image forensics",
-      note: "Container & structural facts only; metadata absence is not proof of origin",
+      note: "Container compression, quantization, subsampling & EOF structural facts",
       values: [
         { label: "Encoding", value: container.encoding },
         { label: "Bit depth", value: container.bitDepth },
+        ...(container.chromaSubsampling !== "Not applicable"
+          ? [{ label: "Chroma subsampling", value: container.chromaSubsampling }]
+          : []),
+        ...(container.jpegQuality !== "Not applicable"
+          ? [{ label: "Estimated JPEG quality", value: container.jpegQuality }]
+          : []),
+        {
+          label: "Trailing bytes after EOF",
+          value:
+            container.trailingBytes > 0
+              ? `${container.trailingBytes} extra byte(s) after end marker`
+              : "0 bytes (clean container ending)",
+        },
         {
           label: "Assessment",
           value: "File facts extracted locally; no automated manipulation verdict is assumed.",
@@ -1010,7 +1226,19 @@ export async function fetchImageForInspection(
     throw new Error("Enter a valid public HTTPS image URL.");
   }
   if (parsed.protocol !== "https:") {
-    throw new Error("Only public HTTPS image URLs can be fetched.");
+    throw new Error("Only public HTTPS image or video URLs can be fetched.");
+  }
+
+  // Unwrap Shopify CDN resize/format parameters so forensics inspects untouched source bytes.
+  if (parsed.hostname.includes("shopify") || parsed.pathname.includes("/cdn/shop/")) {
+    parsed.searchParams.delete("format");
+    parsed.searchParams.delete("width");
+    parsed.searchParams.delete("height");
+    parsed.searchParams.delete("crop");
+    parsed.pathname = parsed.pathname.replace(
+      /_(?:pico|icon|thumb|small|compact|medium|large|grande|1024x1024|2048x2048|master)(?=\.(?:jpe?g|png|webp|gif)(?:\?|$))/i,
+      "",
+    );
   }
 
   let response: Response | null = null;
@@ -1049,13 +1277,21 @@ export async function fetchImageForInspection(
   const contentType = (response.headers.get("content-type") ?? "").split(";")[0]?.trim() ?? "";
   const buffer = await response.arrayBuffer();
   const bytes = new Uint8Array(buffer);
+  const videoFmt = detectVideoFormat(bytes, contentType);
   const detected = detectImageFormat(bytes, contentType);
-  if (detected === "Unknown" && !contentType.startsWith("image/")) {
-    throw new Error("The URL did not return a supported image file.");
+  if (
+    !videoFmt &&
+    !contentType.startsWith("video/") &&
+    detected === "Unknown" &&
+    !contentType.startsWith("image/")
+  ) {
+    throw new Error("The URL did not return a supported image or video file.");
   }
 
-  const resolvedMime = mimeTypeFromFormat(detected, contentType || "image/jpeg");
-  const pathPart = parsed.pathname.split("/").filter(Boolean).pop() ?? "fetched-image";
+  const resolvedMime = videoFmt
+    ? videoMimeTypeFromFormat(videoFmt, contentType)
+    : mimeTypeFromFormat(detected, contentType || "image/jpeg");
+  const pathPart = parsed.pathname.split("/").filter(Boolean).pop() ?? "fetched-media";
   const filename = /\.[a-z0-9]{2,5}$/i.test(pathPart)
     ? decodeURIComponent(pathPart)
     : `${decodeURIComponent(pathPart)}.${resolvedMime.split("/")[1] ?? "jpg"}`;
@@ -1068,6 +1304,8 @@ export async function fetchImageForInspection(
   };
 }
 
+export const fetchMediaForInspection = fetchImageForInspection;
+
 export async function analyzeImage(
   file: Blob,
   filename: string,
@@ -1075,6 +1313,18 @@ export async function analyzeImage(
   source?: AnalyzeImageSource,
 ): Promise<ImageAuditReport> {
   const bytes = await readBlobBytes(file);
+  const videoFormat = detectVideoFormat(bytes, file.type);
+  if (videoFormat) {
+    return analyzeVideoFile(
+      file,
+      filename,
+      bytes,
+      videoFormat,
+      extractXmpForensics,
+      modifiedAt,
+      source,
+    );
+  }
   const format = detectImageFormat(bytes, file.type);
   const { default: exifr } = await import("exifr");
   let metadata: Record<string, unknown> | null = null;
@@ -1291,6 +1541,7 @@ export async function analyzeImage(
   }
 
   return {
+    mediaKind: "image",
     filename,
     format,
     mimeType: file.type || "Unknown",
@@ -1769,6 +2020,16 @@ export async function createMetadataFreeCopy(
 ): Promise<Blob> {
   const normalizedInputType =
     (mimeType || file.type || "").split(";")[0]?.trim().toLowerCase() ?? "";
+  const rawBytes = await readBlobBytes(file);
+  const videoFmt = detectVideoFormat(rawBytes, normalizedInputType);
+  if (videoFmt || normalizedInputType.startsWith("video/")) {
+    const cleanVideoBytes = stripVideoContainerMetadata(rawBytes, normalizedInputType);
+    const outMime = videoFmt
+      ? videoMimeTypeFromFormat(videoFmt, normalizedInputType)
+      : normalizedInputType || "video/mp4";
+    return new Blob([cleanVideoBytes], { type: outMime });
+  }
+
   const targetType = resolveTargetOutputMime(normalizedInputType, options?.outputFormat);
   const quality = targetType === "image/png" ? 1 : targetType === "image/webp" ? 0.9 : 0.94;
 
@@ -2244,8 +2505,24 @@ export function metadataFreeFilename(
   mimeType: string,
   startingPrefix?: string,
 ): string {
-  const extension = mimeType === "image/jpeg" ? "jpg" : mimeType === "image/webp" ? "webp" : "png";
-  const stem = filename.replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_-]+/g, "-") || "image";
+  const lowerMime = mimeType.toLowerCase();
+  const extension =
+    lowerMime === "video/quicktime"
+      ? "mov"
+      : lowerMime === "video/webm"
+        ? "webm"
+        : lowerMime === "video/x-matroska"
+          ? "mkv"
+          : lowerMime === "video/x-msvideo"
+            ? "avi"
+            : lowerMime.startsWith("video/")
+              ? "mp4"
+              : lowerMime === "image/jpeg"
+                ? "jpg"
+                : lowerMime === "image/webp"
+                  ? "webp"
+                  : "png";
+  const stem = filename.replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_-]+/g, "-") || "media";
   const cleanPrefix = (startingPrefix ?? "")
     .trim()
     .replace(/[^a-zA-Z0-9_-]+/g, "-")

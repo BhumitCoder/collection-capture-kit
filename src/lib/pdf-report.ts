@@ -180,7 +180,7 @@ function appendReportPages(
       current.commands,
       MARGIN_X,
       PAGE_HEIGHT - 32,
-      `STUDIO VAULT  |  A-Z IMAGE FORENSIC REPORT  |  ${report.filename}`,
+      `STUDIO VAULT  |  A-Z ${report.mediaKind === "video" ? "VIDEO" : "IMAGE"} FORENSIC REPORT  |  ${report.filename}`,
       { font: "F2", size: 8, color: "0.42 0.46 0.44" },
     );
     current.commands.push(
@@ -201,11 +201,17 @@ function appendReportPages(
   current.commands.push(
     `0.094 0.278 0.216 rg ${MARGIN_X} ${bannerY.toFixed(2)} ${CONTENT_WIDTH.toFixed(2)} ${bannerHeight} re f`,
   );
-  drawText(current.commands, MARGIN_X + 16, bannerY + 37, "STUDIO VAULT  |  IMAGE A TO Z REPORT", {
-    font: "F2",
-    size: 13,
-    color: "0.98 0.99 0.98",
-  });
+  drawText(
+    current.commands,
+    MARGIN_X + 16,
+    bannerY + 37,
+    `STUDIO VAULT  |  ${report.mediaKind === "video" ? "VIDEO" : "IMAGE"} A TO Z REPORT`,
+    {
+      font: "F2",
+      size: 13,
+      color: "0.98 0.99 0.98",
+    },
+  );
   drawText(
     current.commands,
     MARGIN_X + 16,
@@ -634,7 +640,11 @@ export async function createBatchImageAuditPdfBlob(
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index];
     if (!item) continue;
-    const jpeg = await renderPdfPreviewJpeg(item.previewUrl ?? item.report.thumbnail);
+    const sourcePreview =
+      item.report.mediaKind === "video"
+        ? item.report.thumbnail
+        : (item.previewUrl ?? item.report.thumbnail);
+    const jpeg = await renderPdfPreviewJpeg(sourcePreview);
     let imageRef: string | null = null;
     if (jpeg) {
       imageRef = `Im${index + 1}`;

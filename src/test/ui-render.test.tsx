@@ -43,7 +43,7 @@ describe("Studio Vault pages", () => {
 
     await waitFor(() => {
       expect(
-        screen.getByRole("heading", { name: /Image details & clean copies/i }),
+        screen.getByRole("heading", { name: /Image & video details · clean copies/i }),
       ).toBeInTheDocument();
     });
   });
@@ -480,6 +480,8 @@ describe("Studio Vault pages", () => {
     render(<RouterProvider router={router} />);
 
     const pinInput = await screen.findByLabelText(/Enter Access PIN/i);
+    expect(pinInput.getAttribute("placeholder")).not.toContain("9652");
+    expect(document.body.textContent).not.toContain("9652");
     fireEvent.change(pinInput, { target: { value: "1111" } });
     fireEvent.click(screen.getByRole("button", { name: /Unlock Studio Vault/i }));
 

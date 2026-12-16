@@ -429,4 +429,42 @@ describe("image file inspection helpers", () => {
     expect(xmp.fields).toContainEqual({ key: "photoshop:Credit", value: "My Luxury Brand" });
     expect(xmp.fields).toContainEqual({ key: "dc:rights", value: "© 2026 My Luxury Brand" });
   });
+
+  it("extracts Camera Raw (crs:*), DerivedFrom, and JPEG DQT quality + 4:2:0 subsampling", () => {
+    const xmpPacket = `<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description crs:ProcessVersion="15.4" xmp:CreatorTool="Adobe Photoshop 23.4"><xmpMM:DerivedFrom stRef:instanceID="xmp.iid:123" stRef:documentID="adobe:docid:456"/></rdf:Description></rdf:RDF></x:xmpmeta>`;
+    const xmpBytes = new TextEncoder().encode(xmpPacket);
+    const xmp = extractXmpForensics(xmpBytes);
+    expect(xmp.fields).toContainEqual({ key: "crs:ProcessVersion", value: "15.4" });
+    expect(xmp.fields).toContainEqual({
+      key: "xmpMM:DerivedFrom",
+      value: "instanceID: xmp.iid:123 · documentID: adobe:docid:456",
+    });
+
+    // Synthetic JPEG with DQT (65 bytes) + SOF0 (4:2:0 subsampling) + EOI + 3 trailing bytes
+    const sof0 = [
+      0xff, 0xc0, 0x00, 0x11, 8, 0x04, 0x00, 0x04, 0x00, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1,
+    ];
+    const dqt = [0xff, 0xdb, 0x00, 0x43, 0x00, ...new Array<number>(64).fill(4)];
+    const jpeg = new Uint8Array([
+      0xff,
+      0xd8,
+      ...dqt,
+      ...sof0,
+      0xff,
+      0xda,
+      0x00,
+      0x04,
+      0,
+      0,
+      0xff,
+      0xd9,
+      9,
+      9,
+      9,
+    ]);
+    const details = extractContainerDetails(jpeg, "JPEG");
+    expect(details.chromaSubsampling).toBe("4:2:0");
+    expect(details.jpegQuality).toContain("%");
+    expect(details.trailingBytes).toBe(3);
+  });
 });

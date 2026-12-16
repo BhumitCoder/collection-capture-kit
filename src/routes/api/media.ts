@@ -21,7 +21,8 @@ export const Route = createFileRoute("/api/media")({
 
         try {
           const upstream = await fetchPublicResource(target, {
-            accept: "image/*,video/*,*/*;q=0.8",
+            accept:
+              "image/jpeg,image/png,image/heic,image/tiff,video/mp4,video/quicktime,video/*,image/*;q=0.8,*/*;q=0.5",
             timeoutMs: 30_000,
             signal: request.signal,
           });
