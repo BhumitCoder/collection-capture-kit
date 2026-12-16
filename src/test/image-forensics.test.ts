@@ -6,6 +6,7 @@ import {
   detectImageFormat,
   extractContainerDetails,
   extractImageStructure,
+  extractTiffExifEntries,
   extractXmpForensics,
   fetchImageForInspection,
   formatBytes,
@@ -19,6 +20,7 @@ import {
   stripWebpMetadata,
   summarizeRgbaPixels,
 } from "@/lib/image-forensics";
+import { computeDqtFingerprint, computeSignalMetricsFromRgba } from "@/lib/signal-forensics";
 
 describe("image file inspection helpers", () => {
   afterEach(() => {
@@ -551,5 +553,82 @@ describe("image file inspection helpers", () => {
     });
     const cleanGif = stripGifMetadata(gif);
     expect(extractContainerDetails(cleanGif, "GIF").textEntries).toHaveLength(0);
+  });
+
+  it("extracts raw TIFF EXIF fallback (Make/Model/Software) & sets stripped-header diagnosis for bare WebP", async () => {
+    // Little-endian TIFF with Make ("Canon") and Software ("Capture One")
+    const enc = new TextEncoder();
+    const makeBytes = enc.encode("Canon\0");
+    const softBytes = enc.encode("Capture One\0");
+    // Header (8) + 2 IFD entries (2 + 24 + 4 = 30 -> off 38)
+    const tiff = new Uint8Array(64);
+    tiff.set([0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00], 0);
+    // 2 entries
+    tiff[8] = 2;
+    // Entry 0: Make (0x010f), ASCII (2), count 6, offset 38
+    tiff.set([0x0f, 0x01, 0x02, 0x00, 6, 0, 0, 0, 38, 0, 0, 0], 10);
+    // Entry 1: Software (0x0131), ASCII (2), count 12, offset 46
+    tiff.set([0x31, 0x01, 0x02, 0x00, 12, 0, 0, 0, 46, 0, 0, 0], 22);
+    tiff.set(makeBytes, 38);
+    tiff.set(softBytes, 46);
+
+    const parsed = extractTiffExifEntries(tiff);
+    expect(parsed).toContainEqual({ key: "Make", value: "Canon", category: "EXIF & camera" });
+    expect(parsed).toContainEqual({
+      key: "Software",
+      value: "Capture One",
+      category: "Device & editing",
+    });
+
+    // Bare stripped RIFF WebP (VP8 chunk with no EXIF/XMP) -> zeroHeaderDiagnosis explains why tags=0
+    const bareWebp = new Uint8Array(30);
+    bareWebp.set(enc.encode("RIFF"), 0);
+    bareWebp[4] = 22;
+    bareWebp.set(enc.encode("WEBP"), 8);
+    bareWebp.set(enc.encode("VP8 "), 12);
+    bareWebp[16] = 10;
+    bareWebp.set([0x00, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02, 0xe0, 0x01], 20); // 640x480
+    const bareReport = await analyzeImage(
+      new Blob([bareWebp], { type: "image/webp" }),
+      "image.webp",
+    );
+    expect(bareReport.zeroHeaderDiagnosis).toContain("No EXIF, XMP, IPTC, or C2PA header tags");
+  });
+
+  it("computes standard pixel signal forensics (8x8 JPEG block grid, noise floor, LSB entropy, DQT signature)", () => {
+    const w = 16;
+    const h = 16;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    const recomp = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const idx = (y * w + x) * 4;
+        // Inject 8x8 block step artifact + subtle checkerboard LSB entropy
+        const blockBias = (Math.floor(x / 8) + Math.floor(y / 8)) * 28;
+        const lsb = (x + y) & 1;
+        rgba[idx] = 80 + blockBias + lsb;
+        rgba[idx + 1] = 80 + blockBias;
+        rgba[idx + 2] = 80 + blockBias + lsb;
+        rgba[idx + 3] = 255;
+
+        recomp[idx] = (rgba[idx] ?? 0) + (x % 8 === 0 ? 12 : 1);
+        recomp[idx + 1] = rgba[idx + 1] ?? 0;
+        recomp[idx + 2] = rgba[idx + 2] ?? 0;
+        recomp[idx + 3] = 255;
+      }
+    }
+
+    const sig = computeSignalMetricsFromRgba(rgba, w, h, {
+      rawBytesSize: 512,
+      recompressedRgba: recomp,
+    });
+    expect(sig.jpegBlockGridRatio).toBeGreaterThan(1.5);
+    expect(sig.elaMeanDelta).toBeGreaterThan(0);
+    expect(sig.lsbEntropyBits).toBeGreaterThan(0.9);
+    expect(sig.bitsPerPixel).toBe("16.00 bpp");
+
+    const dqt = computeDqtFingerprint(new Uint8Array(64).fill(16));
+    expect(dqt.lumaSum).toBe(1024);
+    expect(dqt.checksum).toHaveLength(8);
   });
 });

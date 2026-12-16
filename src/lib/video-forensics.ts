@@ -1,4 +1,9 @@
 import {
+  extractC2paJumbfBytes,
+  parseC2paManifest,
+  type C2paForensicsResult,
+} from "@/lib/c2pa-forensics";
+import {
   type ImageAuditReport,
   type ImageDataSection,
   type ImageHistoryEvent,
@@ -8,6 +13,11 @@ import {
   formatBytes,
   summarizeRgbaPixels,
 } from "@/lib/image-forensics";
+import {
+  analyzeCanvasSignalForensics,
+  buildZeroHeaderDiagnosis,
+  type SignalForensicsResult,
+} from "@/lib/signal-forensics";
 
 const MAC_EPOCH_OFFSET_MS = Date.UTC(1904, 0, 1, 0, 0, 0);
 
@@ -276,10 +286,24 @@ function parseIsoBmffVideo(bytes: Uint8Array, extractXmpFn: (b: Uint8Array) => X
   let videoCodec = "";
   let audioCodec = "";
   let frameRateEstimate = "";
+  let gopEstimate = "";
+  let colorInfo = "";
+  let fastStartStatus = "";
+  let editListSummary = "";
   let trackCount = 0;
   let hasEmbeddedXmp = false;
   let xmpResult: XmpForensics = { fields: [], historyTimeline: [] };
   const keysMap: string[] = [];
+
+  const moovIdx = topBoxes.findIndex((b) => b.type === "moov");
+  const mdatIdx = topBoxes.findIndex((b) => b.type === "mdat");
+  if (moovIdx >= 0 && mdatIdx >= 0) {
+    fastStartStatus =
+      moovIdx < mdatIdx
+        ? "Fast-Start enabled (moov before mdat — web/CDN optimized)"
+        : "Sequential capture (mdat before moov — raw camera/recorder layout)";
+    tags.push({ key: "Container Stream Order", value: fastStartStatus, category: "Container" });
+  }
 
   for (const box of topBoxes) {
     const labelMap: Record<string, string> = {
@@ -390,6 +414,8 @@ function parseIsoBmffVideo(bytes: Uint8Array, extractXmpFn: (b: Uint8Array) => X
           let handlerType = "";
           let trackTimescale = 0;
           let trackDuration = 0;
+          let trackSamplesCount = 0;
+          let trackKeyframesCount = 0;
 
           for (const trakChild of readIsoBoxes(
             bytes,
@@ -399,6 +425,17 @@ function parseIsoBmffVideo(bytes: Uint8Array, extractXmpFn: (b: Uint8Array) => X
             if (trakChild.type === "tkhd" && trakChild.size >= trakChild.headerSize + 84) {
               const p = trakChild.start + trakChild.headerSize;
               const version = bytes[p] ?? 0;
+              const tkCreated =
+                version === 1
+                  ? formatMacTimestamp(readUint64BE(bytes, p + 4))
+                  : formatMacTimestamp(readUint32BE(bytes, p + 4));
+              if (tkCreated && !creationIso) {
+                tags.push({
+                  key: `Track ${trackCount} CreationDate`,
+                  value: tkCreated,
+                  category: "Dates & times",
+                });
+              }
               const matrixOffset = version === 1 ? p + 52 : p + 40;
               const dimsOffset = version === 1 ? p + 88 : p + 76;
               if (dimsOffset + 8 <= trakChild.end) {
@@ -408,6 +445,24 @@ function parseIsoBmffVideo(bytes: Uint8Array, extractXmpFn: (b: Uint8Array) => X
                   width = tkW;
                   height = tkH;
                   rotation = computeMatrixRotation(bytes, matrixOffset);
+                }
+              }
+            } else if (trakChild.type === "edts") {
+              const elst = readIsoBoxes(
+                bytes,
+                trakChild.start + trakChild.headerSize,
+                trakChild.end,
+              ).find((b) => b.type === "elst");
+              if (elst && elst.size >= elst.headerSize + 8) {
+                const ep = elst.start + elst.headerSize;
+                const entryCount = readUint32BE(bytes, ep + 4);
+                if (entryCount > 0 && !editListSummary) {
+                  editListSummary = `${entryCount} edit segment(s) in timeline (elst)`;
+                  tags.push({
+                    key: "Timeline Edit List (elst)",
+                    value: editListSummary,
+                    category: "Device & editing",
+                  });
                 }
               }
             } else if (trakChild.type === "mdia") {
@@ -477,13 +532,13 @@ function parseIsoBmffVideo(bytes: Uint8Array, extractXmpFn: (b: Uint8Array) => X
                               value: friendly,
                               category: "Camera & Codec",
                             });
-                            // Extract H.264 Profile & Level from child avcC box inside VisualSampleEntry
                             if (stblChild.end - (stblChild.start + stblChild.headerSize) > 94) {
-                              const avccIdx = readIsoBoxes(
+                              const sampleChildren = readIsoBoxes(
                                 bytes,
                                 stblChild.start + stblChild.headerSize + 94,
                                 stblChild.end,
-                              ).find((b) => b.type === "avcC");
+                              );
+                              const avccIdx = sampleChildren.find((b) => b.type === "avcC");
                               if (avccIdx && avccIdx.size >= avccIdx.headerSize + 4) {
                                 const ap = avccIdx.start + avccIdx.headerSize;
                                 const profileIdc = bytes[ap + 1] ?? 0;
@@ -506,12 +561,81 @@ function parseIsoBmffVideo(bytes: Uint8Array, extractXmpFn: (b: Uint8Array) => X
                                   });
                                 }
                               }
+                              const hvccBox = sampleChildren.find((b) => b.type === "hvcC");
+                              if (hvccBox && hvccBox.size >= hvccBox.headerSize + 18) {
+                                const hp = hvccBox.start + hvccBox.headerSize;
+                                const profileIdc = (bytes[hp + 1] ?? 0) & 0x1f;
+                                const levelIdc = bytes[hp + 12] ?? 0;
+                                const lumaBitDepth = 8 + ((bytes[hp + 17] ?? 0) & 0x07);
+                                tags.push({
+                                  key: "HEVC / H.265 Stream",
+                                  value: `Profile ${profileIdc} · L${(levelIdc / 30).toFixed(1)} · ${lumaBitDepth}-bit`,
+                                  category: "Camera & Codec",
+                                });
+                              }
+                              const av1cBox = sampleChildren.find((b) => b.type === "av1C");
+                              if (av1cBox && av1cBox.size >= av1cBox.headerSize + 3) {
+                                const ap = av1cBox.start + av1cBox.headerSize;
+                                const seqProfile = ((bytes[ap + 1] ?? 0) >> 5) & 0x07;
+                                const highBd = ((bytes[ap + 2] ?? 0) >> 6) & 0x01;
+                                tags.push({
+                                  key: "AV1 Stream Config",
+                                  value: `Profile ${seqProfile} · ${highBd ? "10-bit" : "8-bit"}`,
+                                  category: "Camera & Codec",
+                                });
+                              }
+                              const colrBox = sampleChildren.find((b) => b.type === "colr");
+                              if (colrBox && colrBox.size >= colrBox.headerSize + 11) {
+                                const cp = colrBox.start + colrBox.headerSize;
+                                const colrType = readFourCC(bytes, cp);
+                                if (colrType === "nclx") {
+                                  const prim = readUint16BE(bytes, cp + 4);
+                                  const trc = readUint16BE(bytes, cp + 6);
+                                  const primName =
+                                    prim === 1
+                                      ? "BT.709 / sRGB"
+                                      : prim === 9
+                                        ? "BT.2020 (UHD HDR)"
+                                        : prim === 12
+                                          ? "Display P3"
+                                          : `Primaries #${prim}`;
+                                  const trcName =
+                                    trc === 16
+                                      ? "SMPTE 2084 PQ (HDR10)"
+                                      : trc === 18
+                                        ? "ARIB STD-B67 HLG (HDR)"
+                                        : trc === 1
+                                          ? "BT.709 SDR"
+                                          : `Transfer #${trc}`;
+                                  colorInfo = `${primName} · ${trcName}`;
+                                  tags.push({
+                                    key: "Video Color Primaries",
+                                    value: colorInfo,
+                                    category: "Color profile",
+                                  });
+                                }
+                              }
                             }
                           } else if (handlerType === "soun") {
                             audioCodec = friendly;
+                            let audioDesc = friendly;
+                            const seStart = stblChild.start + stblChild.headerSize + 8;
+                            if (seStart + 36 <= stblChild.end) {
+                              const channels = readUint16BE(bytes, seStart + 24);
+                              const sampleRate = readUint32BE(bytes, seStart + 32) >>> 16;
+                              if (channels > 0 && sampleRate > 0) {
+                                const chLabel =
+                                  channels === 1
+                                    ? "Mono"
+                                    : channels === 2
+                                      ? "Stereo (2ch)"
+                                      : `${channels}ch`;
+                                audioDesc = `${friendly} · ${sampleRate} Hz · ${chLabel}`;
+                              }
+                            }
                             tags.push({
                               key: "Audio Codec",
-                              value: friendly,
+                              value: audioDesc,
                               category: "Camera & Codec",
                             });
                           }
@@ -536,10 +660,20 @@ function parseIsoBmffVideo(bytes: Uint8Array, extractXmpFn: (b: Uint8Array) => X
                             totalSamples += readUint32BE(bytes, pos);
                             pos += 8;
                           }
+                          trackSamplesCount = totalSamples;
                           const durSec = trackDuration / trackTimescale;
                           if (totalSamples > 0 && durSec > 0) {
                             frameRateEstimate = `${(totalSamples / durSec).toFixed(2)} fps (${totalSamples} frames)`;
                           }
+                        } else if (
+                          stblChild.type === "stss" &&
+                          handlerType === "vide" &&
+                          stblChild.size >= stblChild.headerSize + 8
+                        ) {
+                          trackKeyframesCount = readUint32BE(
+                            bytes,
+                            stblChild.start + stblChild.headerSize + 4,
+                          );
                         }
                       }
                     }
@@ -547,6 +681,16 @@ function parseIsoBmffVideo(bytes: Uint8Array, extractXmpFn: (b: Uint8Array) => X
                 }
               }
             }
+          }
+
+          if (handlerType === "vide" && trackKeyframesCount > 0 && trackSamplesCount > 0) {
+            const avgGop = Math.max(1, Math.round(trackSamplesCount / trackKeyframesCount));
+            gopEstimate = `${trackKeyframesCount} keyframes (~${avgGop} frames/GOP)`;
+            tags.push({
+              key: "Keyframe / GOP Cadence",
+              value: gopEstimate,
+              category: "Camera & Codec",
+            });
           }
         }
       }
@@ -591,11 +735,36 @@ function parseIsoBmffVideo(bytes: Uint8Array, extractXmpFn: (b: Uint8Array) => X
     videoCodec,
     audioCodec,
     frameRateEstimate,
+    gopEstimate,
+    colorInfo,
+    fastStartStatus,
+    editListSummary,
     trackCount,
   };
 }
 
-async function probeVideoVisuals(file: Blob): Promise<{
+async function seekVideoTo(video: HTMLVideoElement, seconds: number): Promise<void> {
+  if (!Number.isFinite(seconds) || seconds <= 0) return;
+  await new Promise<void>((resolve) => {
+    const timer = window.setTimeout(resolve, 900);
+    const done = () => {
+      window.clearTimeout(timer);
+      video.removeEventListener("seeked", done);
+      resolve();
+    };
+    video.addEventListener("seeked", done);
+    try {
+      video.currentTime = seconds;
+    } catch {
+      done();
+    }
+  });
+}
+
+async function probeVideoVisuals(
+  file: Blob,
+  rawBytesSize: number,
+): Promise<{
   width: number;
   height: number;
   duration: number;
@@ -604,6 +773,8 @@ async function probeVideoVisuals(file: Blob): Promise<{
   histogram: string[];
   dHash: string;
   thumbnail: string | null;
+  filmstripFrames: string[];
+  signalForensics?: SignalForensicsResult;
 }> {
   if (
     typeof document === "undefined" ||
@@ -619,6 +790,7 @@ async function probeVideoVisuals(file: Blob): Promise<{
       histogram: [],
       dHash: "Unavailable",
       thumbnail: null,
+      filmstripFrames: [],
     };
   }
 
@@ -633,6 +805,7 @@ async function probeVideoVisuals(file: Blob): Promise<{
       histogram: [],
       dHash: "Unavailable",
       thumbnail: null,
+      filmstripFrames: [],
     };
   }
 
@@ -640,15 +813,21 @@ async function probeVideoVisuals(file: Blob): Promise<{
   const video = document.createElement("video");
   video.muted = true;
   video.playsInline = true;
-  video.preload = "metadata";
+  video.preload = "auto";
   video.src = videoUrl;
 
   try {
     await new Promise<void>((resolve, reject) => {
-      const timer = window.setTimeout(() => reject(new Error("Video timeout")), 3000);
+      const timer = window.setTimeout(() => reject(new Error("Video timeout")), 4000);
       video.onloadeddata = () => {
         window.clearTimeout(timer);
         resolve();
+      };
+      video.onloadedmetadata = () => {
+        if (video.readyState >= 2) {
+          window.clearTimeout(timer);
+          resolve();
+        }
       };
       video.onerror = () => {
         window.clearTimeout(timer);
@@ -703,8 +882,18 @@ async function probeVideoVisuals(file: Blob): Promise<{
             .join("") ?? "Unavailable";
       }
 
-      // Capture poster thumbnail
+      // Capture opening-frame signal forensics (ELA, noise residual, 8x8 block grid, LSB entropy)
+      let signalForensics: SignalForensicsResult | undefined;
+      try {
+        const sig = await analyzeCanvasSignalForensics(video, vw, vh, rawBytesSize);
+        if (sig) signalForensics = sig;
+      } catch {
+        // Optional pixel forensics gracefully skipped if video surface is protected.
+      }
+
+      // Capture poster thumbnail + 3-frame timeline filmstrip (start, middle, end)
       let thumbnail: string | null = null;
+      const filmstripFrames: string[] = [];
       const tc = document.createElement("canvas");
       const scale = Math.min(1, 320 / Math.max(vw, vh));
       tc.width = Math.max(1, Math.round(vw * scale));
@@ -714,6 +903,21 @@ async function probeVideoVisuals(file: Blob): Promise<{
         tCtx.drawImage(video, 0, 0, tc.width, tc.height);
         const blob = await new Promise<Blob | null>((res) => tc.toBlob(res, "image/jpeg", 0.84));
         if (blob) thumbnail = URL.createObjectURL(blob);
+
+        if (dur >= 0.4 && typeof tc.toDataURL === "function") {
+          for (const ratio of [0.05, 0.5, 0.9]) {
+            await seekVideoTo(video, Math.max(0.05, dur * ratio));
+            tCtx.drawImage(video, 0, 0, tc.width, tc.height);
+            try {
+              const frameUrl = tc.toDataURL("image/jpeg", 0.72);
+              if (frameUrl.startsWith("data:image/jpeg")) {
+                filmstripFrames.push(frameUrl);
+              }
+            } catch {
+              // Skip unreadable frame.
+            }
+          }
+        }
       }
       c.width = 0;
       hc.width = 0;
@@ -726,6 +930,8 @@ async function probeVideoVisuals(file: Blob): Promise<{
         ...colorSummary,
         dHash,
         thumbnail,
+        filmstripFrames,
+        ...(signalForensics ? { signalForensics } : {}),
       };
     }
 
@@ -738,6 +944,7 @@ async function probeVideoVisuals(file: Blob): Promise<{
       histogram: [],
       dHash: "Unavailable",
       thumbnail: null,
+      filmstripFrames: [],
     };
   } catch {
     return {
@@ -749,11 +956,99 @@ async function probeVideoVisuals(file: Blob): Promise<{
       histogram: [],
       dHash: "Unavailable",
       thumbnail: null,
+      filmstripFrames: [],
     };
   } finally {
     URL.revokeObjectURL(videoUrl);
     video.removeAttribute("src");
   }
+}
+
+function readUint32LE(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset] ?? 0) |
+      ((bytes[offset + 1] ?? 0) << 8) |
+      ((bytes[offset + 2] ?? 0) << 16) |
+      ((bytes[offset + 3] ?? 0) << 24)) >>>
+    0
+  );
+}
+
+const AVI_INFO_LABELS: Record<string, { label: string; category: string }> = {
+  ISFT: { label: "AVI Software / Encoder (ISFT)", category: "Device & editing" },
+  ICRD: { label: "AVI Creation Date (ICRD)", category: "Dates & times" },
+  IART: { label: "AVI Artist (IART)", category: "Device & editing" },
+  ICOP: { label: "AVI Copyright (ICOP)", category: "Device & editing" },
+  INAM: { label: "AVI Title (INAM)", category: "General Metadata" },
+  ICMT: { label: "AVI Comment (ICMT)", category: "Embedded Text" },
+};
+
+function parseAviVideo(bytes: Uint8Array) {
+  const tags: ImageTagEntry[] = [];
+  const structure: Array<{ name: string; size: number }> = [];
+  let width = 0;
+  let height = 0;
+  let durationSeconds = 0;
+  let videoCodec = "";
+  let frameRateEstimate = "";
+
+  if (bytes.length < 12) {
+    return { tags, structure, width, height, durationSeconds, videoCodec, frameRateEstimate };
+  }
+
+  let offset = 12;
+  const limit = Math.min(bytes.length, 512_000);
+  while (offset + 8 <= limit) {
+    const id = readFourCC(bytes, offset);
+    const sz = readUint32LE(bytes, offset + 4);
+    if (offset + 8 + sz > bytes.length) break;
+    if (id === "LIST" && sz >= 4) {
+      const listType = readFourCC(bytes, offset + 8);
+      structure.push({ name: `LIST · ${listType}`, size: sz });
+      let pos = offset + 12;
+      const listEnd = offset + 8 + sz;
+      while (pos + 8 <= listEnd) {
+        const subId = readFourCC(bytes, pos);
+        const subSz = readUint32LE(bytes, pos + 4);
+        if (pos + 8 + subSz > listEnd) break;
+        if (subId === "avih" && subSz >= 36) {
+          const microSecPerFrame = readUint32LE(bytes, pos + 8);
+          const totalFrames = readUint32LE(bytes, pos + 24);
+          width = readUint32LE(bytes, pos + 40);
+          height = readUint32LE(bytes, pos + 44);
+          if (microSecPerFrame > 0) {
+            const fps = 1_000_000 / microSecPerFrame;
+            if (totalFrames > 0) durationSeconds = totalFrames / fps;
+            frameRateEstimate = `${fps.toFixed(2)} fps${totalFrames > 0 ? ` (${totalFrames} frames)` : ""}`;
+            tags.push({
+              key: "Video Frame Rate",
+              value: frameRateEstimate,
+              category: "Camera & Codec",
+            });
+          }
+        } else if (subId === "strh" && subSz >= 8) {
+          const stype = readFourCC(bytes, pos + 8);
+          const handler = readFourCC(bytes, pos + 12).trim();
+          if (stype === "vids" && handler) {
+            videoCodec = handler;
+            tags.push({ key: "Video Codec", value: handler, category: "Camera & Codec" });
+          }
+        } else if (listType === "INFO" && AVI_INFO_LABELS[subId] && subSz > 0) {
+          const spec = AVI_INFO_LABELS[subId];
+          const val = new TextDecoder("utf-8", { fatal: false })
+            .decode(bytes.subarray(pos + 8, pos + 8 + subSz))
+            .replace(/\0/g, "")
+            .trim();
+          if (val) tags.push({ key: spec.label, value: val, category: spec.category });
+        }
+        pos += 8 + subSz + (subSz % 2);
+      }
+    } else {
+      structure.push({ name: id, size: sz });
+    }
+    offset += 8 + sz + (sz % 2);
+  }
+  return { tags, structure, width, height, durationSeconds, videoCodec, frameRateEstimate };
 }
 
 function parseEbmlTags(bytes: Uint8Array): ImageTagEntry[] {
@@ -815,12 +1110,25 @@ export async function analyzeVideoFile(
 
   const isIso = format === "MP4" || format === "MOV" || format === "M4V";
   const parsedIso = isIso ? parseIsoBmffVideo(bytes, extractXmpFn) : null;
+  const parsedAvi = format === "AVI" ? parseAviVideo(bytes) : null;
   const ebmlTags = format === "WebM" || format === "MKV" ? parseEbmlTags(bytes) : [];
-  const visuals = await probeVideoVisuals(file);
+  const visuals = await probeVideoVisuals(file, bytes.byteLength);
 
-  const finalWidth = visuals.width > 0 ? visuals.width : (parsedIso?.width ?? 0);
-  const finalHeight = visuals.height > 0 ? visuals.height : (parsedIso?.height ?? 0);
-  const durationSec = visuals.duration > 0 ? visuals.duration : (parsedIso?.durationSeconds ?? 0);
+  // Parse C2PA / JUMBF Content Credentials inside MP4 / MOV / M4V (Sora / Veo / Premiere)
+  const c2paBytes = extractC2paJumbfBytes(bytes, format);
+  let c2pa: C2paForensicsResult | null = null;
+  if (c2paBytes) {
+    c2pa = parseC2paManifest(c2paBytes);
+  }
+
+  const finalWidth =
+    visuals.width > 0 ? visuals.width : (parsedIso?.width ?? parsedAvi?.width ?? 0);
+  const finalHeight =
+    visuals.height > 0 ? visuals.height : (parsedIso?.height ?? parsedAvi?.height ?? 0);
+  const durationSec =
+    visuals.duration > 0
+      ? visuals.duration
+      : (parsedIso?.durationSeconds ?? parsedAvi?.durationSeconds ?? 0);
   const hasDims = finalWidth > 0 && finalHeight > 0;
   const bitrateBps = durationSec > 0 ? (bytes.byteLength * 8) / durationSec : 0;
   const bitrateLabel =
@@ -830,8 +1138,13 @@ export async function analyzeVideoFile(
         ? `${Math.round(bitrateBps / 1000)} kbps`
         : "Unavailable";
 
-  const tags: ImageTagEntry[] = [...(parsedIso?.tags ?? []), ...ebmlTags];
-  if (durationSec > 0) {
+  const tags: ImageTagEntry[] = [
+    ...(parsedIso?.tags ?? []),
+    ...(parsedAvi?.tags ?? []),
+    ...ebmlTags,
+    ...(c2pa?.detected ? c2pa.tags : []),
+  ];
+  if (durationSec > 0 && !tags.some((t) => t.key === "Duration")) {
     tags.push({ key: "Duration", value: formatDuration(durationSec), category: "Camera & Codec" });
   }
   if (bitrateBps > 0) {
@@ -861,7 +1174,69 @@ export async function analyzeVideoFile(
       ? "Fetched from public URL"
       : "Remote file · date not supplied";
 
-  const historyTimeline: ImageHistoryEvent[] = parsedIso?.historyTimeline ?? [];
+  const historyTimeline: ImageHistoryEvent[] = [
+    ...(parsedIso?.historyTimeline ?? []),
+    ...(c2pa?.detected
+      ? c2pa.historyEvents.map((e, idx) => ({
+          ...e,
+          step: (parsedIso?.historyTimeline.length ?? 0) + idx + 1,
+        }))
+      : []),
+  ];
+
+  const provenanceValues = byCategory(
+    /c2pa|jumbf|signature|certificate|credential|manifest|provenance/i,
+  );
+  const colorValues = byCategory(/color|primaries|transfer|hdr|nclx|bt\.709|bt\.2020/i);
+  const aiValues = byCategory(/c2pa|jumbf|ai|digital.?source|claim generator|sora|veo|firefly/i);
+  const historyValues = [
+    ...historyTimeline.map((evt) => ({
+      label: `Step ${evt.step} · ${evt.action}`,
+      value: [evt.when, evt.software, evt.details].filter(Boolean).join(" · ") || evt.action,
+    })),
+    ...byCategory(/elst|edit list|software|creator|writing app|muxing app/i),
+  ];
+
+  const videoForensicsValues: Array<{ label: string; value: string }> = [
+    {
+      label: "Video codec",
+      value: parsedIso?.videoCodec || parsedAvi?.videoCodec || format,
+    },
+    ...(parsedIso?.fastStartStatus
+      ? [{ label: "Stream fast-start layout", value: parsedIso.fastStartStatus }]
+      : []),
+    ...(parsedIso?.gopEstimate
+      ? [{ label: "Keyframe / GOP cadence", value: parsedIso.gopEstimate }]
+      : []),
+    ...(parsedIso?.editListSummary
+      ? [{ label: "Timeline edit list (elst)", value: parsedIso.editListSummary }]
+      : []),
+    ...(visuals.signalForensics
+      ? [
+          {
+            label: "Opening-frame Q90 ELA",
+            value: `${visuals.signalForensics.elaMeanDelta} mean / ${visuals.signalForensics.elaMaxDelta} peak`,
+          },
+          {
+            label: "8x8 block grid ratio",
+            value: `${visuals.signalForensics.jpegBlockGridRatio}x`,
+          },
+          {
+            label: "Opening-frame noise floor",
+            value: `${visuals.signalForensics.noiseFloorSigma} sigma · Edge ${visuals.signalForensics.edgeSharpness}`,
+          },
+          {
+            label: "LSB entropy",
+            value: `${visuals.signalForensics.lsbEntropyBits} bits/bit`,
+          },
+        ]
+      : []),
+    {
+      label: "Assessment",
+      value: "Video atoms, bitrate, GOP cadence & frame signals extracted locally.",
+    },
+  ];
+
   const sections: ImageDataSection[] = [
     {
       title: "Basic metadata",
@@ -891,8 +1266,8 @@ export async function analyzeVideoFile(
     },
     {
       title: "Camera & codec",
-      note: "Video/audio codecs, frame rate, rotation & camera hardware",
-      values: byCategory(/codec|frame rate|rotation|make|model|bitrate/i),
+      note: "Video/audio codecs, frame rate, GOP cadence, rotation & camera hardware",
+      values: byCategory(/codec|frame rate|gop|rotation|make|model|bitrate|hevc|av1|h\.264/i),
     },
     {
       title: "Dates & times",
@@ -907,7 +1282,7 @@ export async function analyzeVideoFile(
     {
       title: "Device & editing",
       note: "Encoder, QuickTime software, XMP & editing provenance",
-      values: byCategory(/device & editing|encoder|software|creator|artist|copyright/i),
+      values: byCategory(/device & editing|encoder|software|creator|artist|copyright|app/i),
     },
     {
       title: "Video fingerprints",
@@ -918,22 +1293,96 @@ export async function analyzeVideoFile(
       ],
     },
     {
+      title: "Signatures & provenance",
+      note: "C2PA JUMBF / MP4 uuid content credentials presence check",
+      values:
+        provenanceValues.length > 0
+          ? provenanceValues
+          : [
+              {
+                label: "C2PA / signatures",
+                value: "No C2PA / JUMBF provenance manifest found inside container",
+              },
+            ],
+    },
+    {
+      title: "Editing history",
+      note: "Timeline edit lists (elst), XMP history, and muxer/encoder trail",
+      values:
+        historyValues.length > 0
+          ? historyValues
+          : [{ label: "History", value: "No editing timeline or muxing history tags retained" }],
+    },
+    {
+      title: "Color profile",
+      note: "Bitstream nclx primaries, SDR/HDR transfer characteristics",
+      values:
+        colorValues.length > 0
+          ? colorValues
+          : [
+              {
+                label: "Color primaries",
+                value: "No explicit nclx/colr atom declared (default BT.709/sRGB)",
+              },
+            ],
+    },
+    {
+      title: "Video forensics",
+      note: "Stream fast-start layout, GOP intervals & opening-frame signal analysis",
+      values: videoForensicsValues,
+    },
+    {
+      title: "AI & C2PA indicators",
+      note: "Checks MP4/MOV uuid JUMBF Content Credentials and XMP creator declarations",
+      values:
+        aiValues.length > 0
+          ? aiValues
+          : [
+              {
+                label: "Embedded indicators",
+                value:
+                  "No C2PA or XMP AI generator assertions embedded · social platforms often strip container manifests on re-upload",
+              },
+            ],
+    },
+    {
       title: "File structure",
       note: "Top-level video container atoms / boxes",
-      values: (parsedIso?.structure ?? [{ name: `${format} stream`, size: bytes.byteLength }]).map(
-        (item, idx) => ({
-          label: `Part ${idx + 1} · ${item.name}`,
-          value: formatBytes(item.size),
-        }),
-      ),
+      values: (
+        parsedIso?.structure ??
+        parsedAvi?.structure ?? [{ name: `${format} stream`, size: bytes.byteLength }]
+      ).map((item, idx) => ({
+        label: `Part ${idx + 1} · ${item.name}`,
+        value: formatBytes(item.size),
+      })),
     },
   ];
+
+  // Fill factual messages for empty sections so video matches image clarity
+  for (const s of sections) {
+    if (s.values.length === 0) {
+      s.values.push({
+        label: s.title,
+        value: `No ${s.title.toLowerCase()} atoms retained in this container (may have been stripped on export/re-upload)`,
+      });
+    }
+  }
 
   const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
   const aspect =
     hasDims && gcd(finalWidth, finalHeight) > 0
       ? `${Math.round(finalWidth / gcd(finalWidth, finalHeight))}:${Math.round(finalHeight / gcd(finalWidth, finalHeight))} (${(finalWidth / finalHeight).toFixed(2)}:1)`
       : "Unavailable";
+
+  const hasProvenanceTags = allTags.some((t) =>
+    /\b(Dates|GPS|Device|Signatures|AI|General|Embedded Text)\b/i.test(t.category),
+  );
+  const zeroHeaderDiagnosis = !hasProvenanceTags
+    ? buildZeroHeaderDiagnosis({
+        format,
+        ...(visuals.signalForensics ? { signal: visuals.signalForensics } : {}),
+      })
+    : undefined;
 
   return {
     mediaKind: "video",
@@ -950,9 +1399,12 @@ export async function analyzeVideoFile(
       : "Unavailable",
     aspectRatio: aspect,
     resolution: hasDims ? `${finalWidth} × ${finalHeight} px` : "Unavailable",
-    dpi: parsedIso?.frameRateEstimate || "Video stream",
-    bitDepth: parsedIso?.videoCodec || format,
-    encoding: [parsedIso?.videoCodec, parsedIso?.audioCodec].filter(Boolean).join(" + ") || format,
+    dpi: parsedIso?.frameRateEstimate || parsedAvi?.frameRateEstimate || "Video stream",
+    bitDepth: parsedIso?.videoCodec || parsedAvi?.videoCodec || format,
+    encoding:
+      [parsedIso?.videoCodec || parsedAvi?.videoCodec, parsedIso?.audioCodec]
+        .filter(Boolean)
+        .join(" + ") || format,
     sourceLabel,
     ...(source?.sourceUrl ? { sourceUrl: source.sourceUrl } : {}),
     cryptographicHash: hash,
@@ -966,10 +1418,13 @@ export async function analyzeVideoFile(
       palette: visuals.palette,
       histogram: visuals.histogram,
     },
+    ...(visuals.signalForensics ? { signalForensics: visuals.signalForensics } : {}),
+    ...(visuals.filmstripFrames.length > 0 ? { filmstripFrames: visuals.filmstripFrames } : {}),
+    ...(zeroHeaderDiagnosis ? { zeroHeaderDiagnosis } : {}),
     thumbnail: visuals.thumbnail,
     thumbnailType: "image/jpeg",
     clearCopyNote:
-      "Losslessly replaces QuickTime udta, meta, and Adobe XMP metadata atoms with zeroed 'free' padding while preserving exact media chunk offsets and quality.",
+      "Losslessly replaces QuickTime udta, meta, XMP/C2PA uuid, WebM app tags, and AVI INFO metadata with neutral padding while preserving exact media offsets and quality.",
   };
 }
 
@@ -995,8 +1450,8 @@ function zeroFullBoxTimestamps(output: Uint8Array, box: IsoBox): void {
 }
 
 /**
- * Strips metadata atoms (`udta`, `meta`, Adobe XMP `uuid`) and container timestamps (`mvhd`, `tkhd`, `mdhd`)
- * from MP4/MOV/M4V containers losslessly without shifting `mdat` byte offsets.
+ * Strips metadata atoms (`udta`, `meta`, Adobe XMP / C2PA `uuid`), timestamps (`mvhd`, `tkhd`, `mdhd`),
+ * WebM/MKV `MuxingApp`/`WritingApp`, and AVI `LIST INFO` chunks losslessly without breaking media offsets.
  */
 export function stripVideoContainerMetadata(
   bytes: Uint8Array,
@@ -1008,7 +1463,13 @@ export function stripVideoContainerMetadata(
 
   if (format === "MP4" || format === "MOV" || format === "M4V") {
     for (const topBox of readIsoBoxes(output, 0, output.length)) {
-      if (topBox.type === "udta" || topBox.type === "meta" || topBox.type === "uuid") {
+      if (
+        topBox.type === "udta" ||
+        topBox.type === "meta" ||
+        topBox.type === "uuid" ||
+        topBox.type === "c2pa" ||
+        topBox.type === "jumb"
+      ) {
         scrubBoxToFree(output, topBox);
       } else if (topBox.type === "moov") {
         for (const moovChild of readIsoBoxes(
@@ -1016,7 +1477,13 @@ export function stripVideoContainerMetadata(
           topBox.start + topBox.headerSize,
           topBox.end,
         )) {
-          if (moovChild.type === "udta" || moovChild.type === "meta" || moovChild.type === "uuid") {
+          if (
+            moovChild.type === "udta" ||
+            moovChild.type === "meta" ||
+            moovChild.type === "uuid" ||
+            moovChild.type === "c2pa" ||
+            moovChild.type === "jumb"
+          ) {
             scrubBoxToFree(output, moovChild);
           } else if (moovChild.type === "mvhd") {
             zeroFullBoxTimestamps(output, moovChild);
@@ -1059,6 +1526,23 @@ export function stripVideoContainerMetadata(
           output.fill(0x20, i + 3, i + 3 + vLen);
         }
       }
+    }
+  } else if (format === "AVI" && output.length >= 12) {
+    // Rewrite LIST INFO to JUNK + zeroes to preserve exact RIFF chunk offsets
+    let offset = 12;
+    const limit = Math.min(output.length, 512_000);
+    while (offset + 8 <= limit) {
+      const id = readFourCC(output, offset);
+      const sz = readUint32LE(output, offset + 4);
+      if (offset + 8 + sz > output.length) break;
+      if (id === "LIST" && sz >= 4 && readFourCC(output, offset + 8) === "INFO") {
+        output[offset] = 0x4a; // J
+        output[offset + 1] = 0x55; // U
+        output[offset + 2] = 0x4e; // N
+        output[offset + 3] = 0x4b; // K
+        output.fill(0, offset + 8, offset + 8 + sz);
+      }
+      offset += 8 + sz + (sz % 2);
     }
   }
   return output;

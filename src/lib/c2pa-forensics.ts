@@ -29,8 +29,62 @@ function readFourCC(bytes: Uint8Array, offset: number): string {
   );
 }
 
+const C2PA_JUMBF_UUID_HEX = "d8fec3d61b0e483c92975828877ec481";
+
+function toHexLower(slice: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < slice.length; i += 1) {
+    out += (slice[i] ?? 0).toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function collectIsoC2paBoxes(
+  bytes: Uint8Array,
+  from: number,
+  to: number,
+  out: Uint8Array[],
+  depth = 0,
+) {
+  if (depth > 4) return;
+  let offset = from;
+  while (offset + 8 <= to) {
+    const rawSize = readUint32BE(bytes, offset);
+    const type = readFourCC(bytes, offset + 4);
+    let headerSize = 8;
+    let size = rawSize;
+    if (rawSize === 1) {
+      if (offset + 16 > to) break;
+      const hi = readUint32BE(bytes, offset + 8);
+      const lo = readUint32BE(bytes, offset + 12);
+      size = hi * 4294967296 + lo;
+      headerSize = 16;
+    } else if (rawSize === 0) {
+      size = to - offset;
+    }
+    if (size < headerSize || offset + size > to) break;
+    const bodyStart = offset + headerSize;
+    const end = offset + size;
+
+    if (type === "uuid" && end - bodyStart >= 16) {
+      const uuidHex = toHexLower(bytes.subarray(bodyStart, bodyStart + 16));
+      if (uuidHex === C2PA_JUMBF_UUID_HEX) {
+        out.push(bytes.subarray(bodyStart + 16, end));
+      }
+    } else if (type === "c2pa" || type === "jumb" || type === "caBX") {
+      out.push(bytes.subarray(bodyStart, end));
+    } else if (type === "moov" || type === "udta" || type === "trak" || type === "iprp") {
+      collectIsoC2paBoxes(bytes, bodyStart, end, out, depth + 1);
+    } else if (type === "meta" && end - bodyStart > 4) {
+      collectIsoC2paBoxes(bytes, bodyStart + 4, end, out, depth + 1);
+    }
+    offset = end;
+  }
+}
+
 /**
- * Extracts raw C2PA / JUMBF payloads from PNG `caBX` chunks or JPEG `APP11` (`0xEB`) segments.
+ * Extracts raw C2PA / JUMBF payloads from PNG `caBX`, JPEG `APP11` (`0xEB`),
+ * WebP `C2PA`/`JUMB` chunks, and MP4/MOV/HEIC/AVIF `uuid`/JUMBF boxes.
  */
 export function extractC2paJumbfBytes(bytes: Uint8Array, format: string): Uint8Array | null {
   const chunks: Uint8Array[] = [];
@@ -73,7 +127,27 @@ export function extractC2paJumbfBytes(bytes: Uint8Array, format: string): Uint8A
       }
       offset += segLen;
     }
-  } else {
+  } else if (format === "WebP" && bytes.length >= 12) {
+    let offset = 12;
+    while (offset + 8 <= bytes.length) {
+      const fourCC = readFourCC(bytes, offset);
+      const len =
+        ((bytes[offset + 4] ?? 0) |
+          ((bytes[offset + 5] ?? 0) << 8) |
+          ((bytes[offset + 6] ?? 0) << 16) |
+          ((bytes[offset + 7] ?? 0) << 24)) >>>
+        0;
+      if (offset + 8 + len > bytes.length) break;
+      if (fourCC === "C2PA" || fourCC === "JUMB") {
+        chunks.push(bytes.subarray(offset + 8, offset + 8 + len));
+      }
+      offset += 8 + len + (len % 2);
+    }
+  } else if (/^(MP4|MOV|M4V|HEIC|AVIF)$/i.test(format) && bytes.length >= 12) {
+    collectIsoC2paBoxes(bytes, 0, bytes.length, chunks);
+  }
+
+  if (chunks.length === 0) {
     const ascii = new TextDecoder("latin1").decode(
       bytes.subarray(0, Math.min(bytes.length, 512_000)),
     );

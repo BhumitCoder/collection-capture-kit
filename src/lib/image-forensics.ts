@@ -4,6 +4,12 @@ import {
   type C2paForensicsResult,
 } from "@/lib/c2pa-forensics";
 import {
+  analyzeCanvasSignalForensics,
+  buildZeroHeaderDiagnosis,
+  computeDqtFingerprint,
+  type SignalForensicsResult,
+} from "@/lib/signal-forensics";
+import {
   analyzeVideoFile,
   detectVideoFormat,
   stripVideoContainerMetadata,
@@ -62,6 +68,9 @@ export type ImageAuditReport = {
   allTags: ImageTagEntry[];
   sections: ImageDataSection[];
   colors: { averageRgb: string; palette: ImagePaletteColor[]; histogram: string[] };
+  signalForensics?: SignalForensicsResult;
+  filmstripFrames?: string[];
+  zeroHeaderDiagnosis?: string;
   thumbnail: string | null;
   thumbnailType: string;
   clearCopyNote: string;
@@ -72,6 +81,7 @@ const jpegMarkers = new Map<number, string>([
   [0xe1, "APP1 · EXIF / XMP"],
   [0xe2, "APP2 · ICC profile"],
   [0xe3, "APP3 · Metadata"],
+  [0xec, "APP12 · Photoshop Ducky"],
   [0xed, "APP13 · IPTC / Photoshop"],
   [0xeb, "APP11 · JUMBF / C2PA"],
   [0xee, "APP14 · Adobe"],
@@ -94,6 +104,13 @@ export function detectImageFormat(bytes: Uint8Array, mimeType = ""): string {
     return "WebP";
   }
   if (String.fromCharCode(...bytes.slice(0, 3)) === "GIF") return "GIF";
+  if (bytes[0] === 0x42 && bytes[1] === 0x4d) return "BMP";
+  if (
+    (bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x2a && bytes[3] === 0x00) ||
+    (bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0x00 && bytes[3] === 0x2a)
+  ) {
+    return "TIFF";
+  }
   const ftyp = String.fromCharCode(...bytes.slice(4, 12));
   if (ftyp === "ftypavif" || ftyp === "ftypavis") return "AVIF";
   if (ftyp === "ftypheic" || ftyp === "ftypheix" || ftyp === "ftypmif1" || ftyp === "ftypmsf1") {
@@ -208,10 +225,27 @@ export function extractImageStructure(
             ? " · XMP"
             : name === "ICCP"
               ? " · ICC profile"
-              : "";
+              : name === "C2PA" || name === "JUMB"
+                ? " · C2PA / JUMBF"
+                : "";
       chunks.push({ name: `${name}${labelSuffix}`, size: length });
       offset += length + (length % 2) + 8;
     }
+  } else if ((format === "HEIC" || format === "AVIF") && bytes.length >= 12) {
+    let offset = 0;
+    while (offset + 8 <= bytes.length) {
+      const rawSize = readUint32BE(bytes, offset);
+      const boxType = String.fromCharCode(...bytes.slice(offset + 4, offset + 8));
+      const size = rawSize === 0 ? bytes.length - offset : rawSize;
+      if (size < 8 || offset + size > bytes.length) break;
+      chunks.push({ name: `ISOBMFF · ${boxType}`, size });
+      offset += size;
+    }
+  } else if (format === "BMP" && bytes.length >= 14) {
+    chunks.push({ name: "BMP File & DIB Header", size: Math.min(bytes.length, 54) });
+    chunks.push({ name: "BMP Pixel Raster", size: Math.max(0, bytes.length - 54) });
+  } else if (format === "TIFF" && bytes.length >= 8) {
+    chunks.push({ name: "TIFF Header & IFD Stream", size: bytes.length });
   }
 
   return chunks;
@@ -648,6 +682,228 @@ function parseIccProfileBytes(
   return entries;
 }
 
+const TIFF_IFD_TAGS: Record<number, { key: string; category: string }> = {
+  0x010f: { key: "Make", category: "EXIF & camera" },
+  0x0110: { key: "Model", category: "EXIF & camera" },
+  0x0112: { key: "Orientation", category: "EXIF & camera" },
+  0x0131: { key: "Software", category: "Device & editing" },
+  0x0132: { key: "ModifyDate", category: "Dates & times" },
+  0x013b: { key: "Artist", category: "Device & editing" },
+  0x8298: { key: "Copyright", category: "Device & editing" },
+  0x9003: { key: "DateTimeOriginal", category: "Dates & times" },
+  0x9004: { key: "CreateDate", category: "Dates & times" },
+  0x829a: { key: "ExposureTime", category: "EXIF & camera" },
+  0x829d: { key: "FNumber", category: "EXIF & camera" },
+  0x8827: { key: "ISO", category: "EXIF & camera" },
+  0x920a: { key: "FocalLength", category: "EXIF & camera" },
+  0xa434: { key: "LensModel", category: "EXIF & camera" },
+  0xa431: { key: "SerialNumber", category: "EXIF & camera" },
+};
+
+/**
+ * Pure-TS TIFF IFD0 + ExifIFD + GPS IFD fallback parser for raw TIFF headers,
+ * WebP `EXIF` chunks, PNG `eXIf` chunks, and HEIC/AVIF `Exif` items.
+ */
+export function extractTiffExifEntries(
+  rawBytes: Uint8Array,
+): Array<{ key: string; value: string; category: string }> {
+  const entries: Array<{ key: string; value: string; category: string }> = [];
+  if (rawBytes.length < 14) return entries;
+
+  // Strip optional 6-byte "Exif\0\0" prefix (or HEIC 4-byte exif_tiff_header_offset prefix)
+  let tiffStart = 0;
+  if (
+    rawBytes[0] === 0x45 &&
+    rawBytes[1] === 0x78 &&
+    rawBytes[2] === 0x69 &&
+    rawBytes[3] === 0x66 &&
+    rawBytes[4] === 0 &&
+    rawBytes[5] === 0
+  ) {
+    tiffStart = 6;
+  } else {
+    for (let i = 0; i <= Math.min(16, rawBytes.length - 8); i += 1) {
+      const a = rawBytes[i];
+      const b = rawBytes[i + 1];
+      const c = rawBytes[i + 2];
+      const d = rawBytes[i + 3];
+      if (
+        (a === 0x49 && b === 0x49 && c === 0x2a && d === 0x00) ||
+        (a === 0x4d && b === 0x4d && c === 0x00 && d === 0x2a)
+      ) {
+        tiffStart = i;
+        break;
+      }
+    }
+  }
+
+  const tiff = rawBytes.subarray(tiffStart);
+  if (tiff.length < 8) return entries;
+  const littleEndian = tiff[0] === 0x49 && tiff[1] === 0x49 && tiff[2] === 0x2a && tiff[3] === 0x00;
+  const bigEndian = tiff[0] === 0x4d && tiff[1] === 0x4d && tiff[2] === 0x00 && tiff[3] === 0x2a;
+  if (!littleEndian && !bigEndian) return entries;
+
+  const u16 = (off: number) =>
+    littleEndian
+      ? (tiff[off] ?? 0) | ((tiff[off + 1] ?? 0) << 8)
+      : ((tiff[off] ?? 0) << 8) | (tiff[off + 1] ?? 0);
+  const u32 = (off: number) =>
+    littleEndian
+      ? ((tiff[off] ?? 0) |
+          ((tiff[off + 1] ?? 0) << 8) |
+          ((tiff[off + 2] ?? 0) << 16) |
+          ((tiff[off + 3] ?? 0) << 24)) >>>
+        0
+      : (((tiff[off] ?? 0) << 24) |
+          ((tiff[off + 1] ?? 0) << 16) |
+          ((tiff[off + 2] ?? 0) << 8) |
+          (tiff[off + 3] ?? 0)) >>>
+        0;
+
+  const typeSizes: Record<number, number> = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8 };
+  const readValueBytes = (
+    type: number,
+    count: number,
+    valueOrOffsetPos: number,
+  ): Uint8Array | null => {
+    const unit = typeSizes[type] ?? 1;
+    const total = unit * count;
+    if (total <= 0 || total > 4096) return null;
+    if (total <= 4) return tiff.subarray(valueOrOffsetPos, valueOrOffsetPos + total);
+    const valOffset = u32(valueOrOffsetPos);
+    if (valOffset + total > tiff.length) return null;
+    return tiff.subarray(valOffset, valOffset + total);
+  };
+
+  let gpsLatRef = "N";
+  let gpsLonRef = "E";
+  let gpsLatDeg: number | null = null;
+  let gpsLonDeg: number | null = null;
+  let exifIfdOffset = 0;
+  let gpsIfdOffset = 0;
+
+  const readIfd = (ifdOffset: number, kind: "ifd0" | "exif" | "gps") => {
+    if (ifdOffset <= 0 || ifdOffset + 2 > tiff.length) return;
+    const count = Math.min(256, u16(ifdOffset));
+    for (let i = 0; i < count; i += 1) {
+      const eOff = ifdOffset + 2 + i * 12;
+      if (eOff + 12 > tiff.length) break;
+      const tag = u16(eOff);
+      const type = u16(eOff + 2);
+      const valCount = u32(eOff + 4);
+      const rawValPos = eOff + 8;
+
+      if (kind === "ifd0" && tag === 0x8769) {
+        exifIfdOffset = u32(rawValPos);
+        continue;
+      }
+      if (kind === "ifd0" && tag === 0x8825) {
+        gpsIfdOffset = u32(rawValPos);
+        continue;
+      }
+
+      if (kind === "gps") {
+        const vb = readValueBytes(type, valCount, rawValPos);
+        if (!vb) continue;
+        if (tag === 0x0001) {
+          gpsLatRef = String.fromCharCode(vb[0] ?? 78).toUpperCase();
+        } else if (tag === 0x0003) {
+          gpsLonRef = String.fromCharCode(vb[0] ?? 69).toUpperCase();
+        } else if (
+          (tag === 0x0002 || tag === 0x0004) &&
+          type === 5 &&
+          valCount >= 3 &&
+          vb.length >= 24
+        ) {
+          const readRatAt = (pos: number) => {
+            const sub = vb.subarray(pos, pos + 8);
+            const num = littleEndian
+              ? ((sub[0] ?? 0) |
+                  ((sub[1] ?? 0) << 8) |
+                  ((sub[2] ?? 0) << 16) |
+                  ((sub[3] ?? 0) << 24)) >>>
+                0
+              : (((sub[0] ?? 0) << 24) |
+                  ((sub[1] ?? 0) << 16) |
+                  ((sub[2] ?? 0) << 8) |
+                  (sub[3] ?? 0)) >>>
+                0;
+            const den = littleEndian
+              ? ((sub[4] ?? 0) |
+                  ((sub[5] ?? 0) << 8) |
+                  ((sub[6] ?? 0) << 16) |
+                  ((sub[7] ?? 0) << 24)) >>>
+                0
+              : (((sub[4] ?? 0) << 24) |
+                  ((sub[5] ?? 0) << 16) |
+                  ((sub[6] ?? 0) << 8) |
+                  (sub[7] ?? 0)) >>>
+                0;
+            return den > 0 ? num / den : 0;
+          };
+          const deg = readRatAt(0) + readRatAt(8) / 60 + readRatAt(16) / 3600;
+          if (tag === 0x0002) gpsLatDeg = deg;
+          else gpsLonDeg = deg;
+        }
+        continue;
+      }
+
+      const spec = TIFF_IFD_TAGS[tag];
+      if (!spec) continue;
+      if (type === 2) {
+        const vb = readValueBytes(type, valCount, rawValPos);
+        if (!vb) continue;
+        const str = new TextDecoder("utf-8", { fatal: false }).decode(vb).replace(/\0/g, "").trim();
+        if (str) entries.push({ key: spec.key, value: str, category: spec.category });
+      } else if (type === 3 && valCount === 1) {
+        const num = u16(rawValPos);
+        entries.push({ key: spec.key, value: String(num), category: spec.category });
+      } else if (type === 5 && valCount === 1) {
+        const vb = readValueBytes(type, valCount, rawValPos);
+        if (vb && vb.length >= 8) {
+          const num = littleEndian
+            ? ((vb[0] ?? 0) | ((vb[1] ?? 0) << 8) | ((vb[2] ?? 0) << 16) | ((vb[3] ?? 0) << 24)) >>>
+              0
+            : (((vb[0] ?? 0) << 24) | ((vb[1] ?? 0) << 16) | ((vb[2] ?? 0) << 8) | (vb[3] ?? 0)) >>>
+              0;
+          const den = littleEndian
+            ? ((vb[4] ?? 0) | ((vb[5] ?? 0) << 8) | ((vb[6] ?? 0) << 16) | ((vb[7] ?? 0) << 24)) >>>
+              0
+            : (((vb[4] ?? 0) << 24) | ((vb[5] ?? 0) << 16) | ((vb[6] ?? 0) << 8) | (vb[7] ?? 0)) >>>
+              0;
+          if (den > 0) {
+            const val = num / den;
+            entries.push({
+              key: spec.key,
+              value:
+                tag === 0x829a && val < 1
+                  ? `1/${Math.round(1 / val)} s`
+                  : `${Number(val.toFixed(2))}`,
+              category: spec.category,
+            });
+          }
+        }
+      }
+    }
+  };
+
+  readIfd(u32(4), "ifd0");
+  if (exifIfdOffset > 0) readIfd(exifIfdOffset, "exif");
+  if (gpsIfdOffset > 0) readIfd(gpsIfdOffset, "gps");
+
+  if (gpsLatDeg !== null && gpsLonDeg !== null) {
+    const lat = gpsLatRef === "S" ? -gpsLatDeg : gpsLatDeg;
+    const lon = gpsLonRef === "W" ? -gpsLonDeg : gpsLonDeg;
+    entries.push({
+      key: "GPS Coordinates",
+      value: `${lat.toFixed(6)}, ${lon.toFixed(6)}`,
+      category: "GPS location",
+    });
+  }
+
+  return entries;
+}
+
 export function extractContainerDetails(bytes: Uint8Array, format: string): ContainerDetails {
   let dpi = "Not specified";
   let bitDepth = "Standard";
@@ -723,8 +979,44 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
         const tq = pqTq & 0x0f;
         const precisionBytes = pqTq >> 4 > 0 ? 2 : 1;
         if (tq === 0 && precisionBytes === 1 && jpegQuality === "Not applicable") {
+          const dqtSig = computeDqtFingerprint(payload.subarray(1, 65));
           const est = estimateJpegQualityFromDqt(payload.subarray(1, 65));
-          if (est !== null) jpegQuality = `~${est}% (DQT Luminance)`;
+          const finalQ = est ?? dqtSig.estimatedQuality;
+          if (finalQ !== null) jpegQuality = `~${finalQ}% (DQT Luminance)`;
+          textEntries.push({
+            key: "JPEG DQT Signature",
+            value: `${dqtSig.encoderHint} · Hash ${dqtSig.checksum}`,
+            category: "Container",
+          });
+        }
+      } else if (marker === 0xdd && payload.length >= 2) {
+        const restartInterval = ((payload[0] ?? 0) << 8) | (payload[1] ?? 0);
+        if (restartInterval > 0) {
+          textEntries.push({
+            key: "JPEG Restart Interval (DRI)",
+            value: `${restartInterval} MCUs`,
+            category: "Container",
+          });
+        }
+      } else if (marker === 0xec && payload.length >= 10) {
+        const sig = new TextDecoder("latin1").decode(payload.subarray(0, 5));
+        if (sig === "Ducky") {
+          let pos = 5;
+          while (pos + 4 <= payload.length) {
+            const tagId = ((payload[pos] ?? 0) << 8) | (payload[pos + 1] ?? 0);
+            const len = ((payload[pos + 2] ?? 0) << 8) | (payload[pos + 3] ?? 0);
+            pos += 4;
+            if (tagId === 0 || len === 0 || pos + len > payload.length) break;
+            if (tagId === 1 && len >= 4) {
+              const duckyQuality = readUint32BE(payload, pos);
+              textEntries.push({
+                key: "Photoshop Save-For-Web Quality",
+                value: `${duckyQuality}% (APP12 Ducky)`,
+                category: "Device & editing",
+              });
+            }
+            pos += len;
+          }
         }
       } else if (marker === 0xed && payload.length >= 14) {
         const sig = new TextDecoder("latin1").decode(payload.subarray(0, 14));
@@ -960,6 +1252,25 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
           value: `${gamma.toFixed(4)}`,
           category: "Color profile",
         });
+      } else if (type === "cHRM" && payload.length >= 32) {
+        const wx = readUint32BE(payload, 0) / 100_000;
+        const wy = readUint32BE(payload, 4) / 100_000;
+        const rx = readUint32BE(payload, 8) / 100_000;
+        const gamutHint =
+          Math.abs(rx - 0.68) < 0.015
+            ? "Display P3 Wide Gamut"
+            : Math.abs(rx - 0.64) < 0.015
+              ? "sRGB / Rec.709 Primaries"
+              : `Custom (R_x=${rx.toFixed(3)}, W=${wx.toFixed(3)},${wy.toFixed(3)})`;
+        textEntries.push({
+          key: "PNG cHRM Chromaticity",
+          value: gamutHint,
+          category: "Color profile",
+        });
+      } else if (type === "eXIf" && payload.length >= 8) {
+        textEntries.push(...extractTiffExifEntries(payload));
+      } else if (type === "caBX" || type === "c2pa") {
+        hasC2paBox = true;
       } else if (type === "acTL" && payload.length >= 8) {
         const numFrames = readUint32BE(payload, 0);
         textEntries.push({
@@ -1023,12 +1334,15 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
         textEntries.push(...parseIccProfileBytes(payload));
       } else if (fourCC === "ANMF") {
         anmfCount += 1;
+      } else if (fourCC === "C2PA" || fourCC === "JUMB") {
+        hasC2paBox = true;
       } else if (fourCC === "EXIF") {
         textEntries.push({
           key: "WebP EXIF Block",
           value: `${formatBytes(length)} raw EXIF block`,
           category: "Container",
         });
+        textEntries.push(...extractTiffExifEntries(payload));
       } else if (fourCC === "XMP ") {
         textEntries.push({
           key: "WebP XMP Block",
@@ -1107,6 +1421,177 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
         category: "Container",
       });
     }
+  } else if ((format === "HEIC" || format === "AVIF") && bytes.length >= 16) {
+    encoding =
+      format === "AVIF" ? "AV1 Image File Format (ISOBMFF)" : "HEVC / HEIF Container (ISOBMFF)";
+    const readBoxRange = (from: number, to: number) => {
+      const list: Array<{ type: string; bodyStart: number; end: number }> = [];
+      let p = from;
+      while (p + 8 <= to) {
+        const sz = readUint32BE(bytes, p);
+        const tp = String.fromCharCode(...bytes.slice(p + 4, p + 8));
+        const realSz = sz === 0 ? to - p : sz;
+        if (realSz < 8 || p + realSz > to) break;
+        list.push({ type: tp, bodyStart: p + 8, end: p + realSz });
+        p += realSz;
+      }
+      return list;
+    };
+
+    const topBoxes = readBoxRange(0, bytes.length);
+    const ftyp = topBoxes.find((b) => b.type === "ftyp");
+    if (ftyp && ftyp.end - ftyp.bodyStart >= 4) {
+      textEntries.push({
+        key: "HEIF/AVIF Major Brand",
+        value: String.fromCharCode(...bytes.slice(ftyp.bodyStart, ftyp.bodyStart + 4)),
+        category: "Container",
+      });
+    }
+
+    const meta = topBoxes.find((b) => b.type === "meta");
+    if (meta && meta.end - meta.bodyStart > 4) {
+      const metaChildren = readBoxRange(meta.bodyStart + 4, meta.end);
+      const iprp = metaChildren.find((b) => b.type === "iprp");
+      if (iprp) {
+        const ipco = readBoxRange(iprp.bodyStart, iprp.end).find((b) => b.type === "ipco");
+        if (ipco) {
+          for (const prop of readBoxRange(ipco.bodyStart, ipco.end)) {
+            if (prop.type === "ispe" && prop.end - prop.bodyStart >= 12) {
+              const pw = readUint32BE(bytes, prop.bodyStart + 4);
+              const ph = readUint32BE(bytes, prop.bodyStart + 8);
+              if (pw > 0 && ph > 0) {
+                textEntries.push({
+                  key: "HEIF Spatial Extent (ispe)",
+                  value: `${pw} × ${ph} px`,
+                  category: "Container",
+                });
+              }
+            } else if (prop.type === "pixi" && prop.end - prop.bodyStart >= 6) {
+              const ch = bytes[prop.bodyStart + 4] ?? 3;
+              const bits = bytes[prop.bodyStart + 5] ?? 8;
+              bitDepth = `${bits}-bit (${ch} channels)`;
+            } else if (prop.type === "irot" && prop.end - prop.bodyStart >= 1) {
+              const rot = (bytes[prop.bodyStart] ?? 0) & 0x03;
+              if (rot > 0) {
+                textEntries.push({
+                  key: "Orientation",
+                  value: `${rot * 90}° CCW`,
+                  category: "EXIF & camera",
+                });
+              }
+            } else if (prop.type === "colr" && prop.end - prop.bodyStart >= 4) {
+              const colrType = String.fromCharCode(
+                ...bytes.slice(prop.bodyStart, prop.bodyStart + 4),
+              );
+              if (colrType === "prof" || colrType === "rICC") {
+                textEntries.push(
+                  ...parseIccProfileBytes(bytes.subarray(prop.bodyStart + 4, prop.end)),
+                );
+              } else if (colrType === "nclx" && prop.end - prop.bodyStart >= 11) {
+                const prim =
+                  ((bytes[prop.bodyStart + 4] ?? 0) << 8) | (bytes[prop.bodyStart + 5] ?? 0);
+                const trc =
+                  ((bytes[prop.bodyStart + 6] ?? 0) << 8) | (bytes[prop.bodyStart + 7] ?? 0);
+                const primName =
+                  prim === 1
+                    ? "BT.709 / sRGB"
+                    : prim === 9
+                      ? "BT.2020 HDR"
+                      : prim === 12
+                        ? "Display P3"
+                        : `Primaries #${prim}`;
+                const trcName =
+                  trc === 16
+                    ? "PQ (HDR10)"
+                    : trc === 18
+                      ? "HLG (HDR)"
+                      : trc === 13
+                        ? "sRGB"
+                        : `Transfer #${trc}`;
+                textEntries.push({
+                  key: "Color Profile (nclx)",
+                  value: `${primName} · ${trcName}`,
+                  category: "Color profile",
+                });
+              }
+            }
+          }
+        }
+      }
+
+      // Locate raw Exif box via iinf ('Exif' item_ID) -> iloc extents
+      const iinf = metaChildren.find((b) => b.type === "iinf");
+      const iloc = metaChildren.find((b) => b.type === "iloc");
+      if (iinf && iloc) {
+        const iinfVer = bytes[iinf.bodyStart] ?? 0;
+        const p = iinf.bodyStart + 4 + (iinfVer === 0 ? 2 : 4);
+        let exifItemId = -1;
+        for (const infe of readBoxRange(p, iinf.end)) {
+          if (infe.type === "infe" && infe.end - infe.bodyStart >= 12) {
+            const iv = bytes[infe.bodyStart] ?? 0;
+            const idOff = infe.bodyStart + 4;
+            const itemId =
+              iv === 3
+                ? readUint32BE(bytes, idOff)
+                : ((bytes[idOff] ?? 0) << 8) | (bytes[idOff + 1] ?? 0);
+            const itemTypeOff = iv === 3 ? idOff + 6 : idOff + 4;
+            const itemType = String.fromCharCode(...bytes.slice(itemTypeOff, itemTypeOff + 4));
+            if (itemType === "Exif") {
+              exifItemId = itemId;
+              break;
+            }
+          }
+        }
+        if (exifItemId >= 0 && iloc.end - iloc.bodyStart >= 8) {
+          const ilocVer = bytes[iloc.bodyStart] ?? 0;
+          const szByte1 = bytes[iloc.bodyStart + 4] ?? 0x44;
+          const szByte2 = bytes[iloc.bodyStart + 5] ?? 0x00;
+          const offSize = (szByte1 >> 4) & 0x0f;
+          const lenSize = szByte1 & 0x0f;
+          const baseOffSize = (szByte2 >> 4) & 0x0f;
+          const idxSize = ilocVer === 1 || ilocVer === 2 ? szByte2 & 0x0f : 0;
+          let lp = iloc.bodyStart + 6;
+          const itemCount =
+            ilocVer < 2 ? ((bytes[lp] ?? 0) << 8) | (bytes[lp + 1] ?? 0) : readUint32BE(bytes, lp);
+          lp += ilocVer < 2 ? 2 : 4;
+          const readVar = (pos: number, len: number) => {
+            let v = 0;
+            for (let k = 0; k < len; k += 1) v = v * 256 + (bytes[pos + k] ?? 0);
+            return v;
+          };
+          for (let idx = 0; idx < itemCount && lp < iloc.end; idx += 1) {
+            const itemId = ilocVer < 2 ? readVar(lp, 2) : readVar(lp, 4);
+            lp += ilocVer < 2 ? 2 : 4;
+            if (ilocVer === 1 || ilocVer === 2) lp += 2;
+            lp += 2 + baseOffSize;
+            const extCount = readVar(lp, 2);
+            lp += 2;
+            for (let ex = 0; ex < extCount && lp < iloc.end; ex += 1) {
+              lp += idxSize;
+              const extOff = readVar(lp, offSize);
+              lp += offSize;
+              const extLen = readVar(lp, lenSize);
+              lp += lenSize;
+              if (itemId === exifItemId && extLen > 8 && extOff + extLen <= bytes.length) {
+                textEntries.push(
+                  ...extractTiffExifEntries(bytes.subarray(extOff, extOff + extLen)),
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+  } else if (format === "TIFF" && bytes.length >= 16) {
+    encoding = "TIFF (Tagged Image File Format)";
+    textEntries.push(...extractTiffExifEntries(bytes));
+  } else if (format === "BMP" && bytes.length >= 54) {
+    const bpp = (bytes[28] ?? 0) | ((bytes[29] ?? 0) << 8);
+    const comp = readUint32LE(bytes, 30);
+    const xPpm = readUint32LE(bytes, 38);
+    bitDepth = `${bpp}-bit BMP`;
+    encoding = comp === 0 ? "BMP Uncompressed RGB" : `BMP Compression (${comp})`;
+    if (xPpm > 0) dpi = `${Math.round(xPpm * 0.0254)} DPI`;
   }
 
   return {
@@ -1934,6 +2419,21 @@ export async function analyzeImage(
     // Metadata and file information remain available for browser-unsupported formats.
   }
 
+  let signalForensics: SignalForensicsResult | undefined;
+  try {
+    if (bitmap && decodedWidth > 0 && decodedHeight > 0) {
+      const sig = await analyzeCanvasSignalForensics(
+        bitmap,
+        decodedWidth,
+        decodedHeight,
+        bytes.byteLength,
+      );
+      if (sig) signalForensics = sig;
+    }
+  } catch {
+    // Visual signal forensics degrades cleanly in headless environments.
+  }
+
   let thumbnail: string | null = null;
   try {
     const thumb = await exifr.thumbnail(bytes);
@@ -2090,6 +2590,52 @@ export async function analyzeImage(
     });
   }
 
+  const forensicsSection = sections.find((section) => section.title === "Image forensics");
+  if (forensicsSection) {
+    if (signalForensics) {
+      forensicsSection.values.push(
+        {
+          label: "Pixel density (bitrate)",
+          value: `${signalForensics.bitsPerPixel} (${signalForensics.compressionRatio})`,
+        },
+        {
+          label: "Q90 ELA mean / peak",
+          value: `${signalForensics.elaMeanDelta} / ${signalForensics.elaMaxDelta} (${signalForensics.elaHighRegionPercent}% high-error area)`,
+        },
+        {
+          label: "8x8 JPEG block grid",
+          value: `${signalForensics.jpegBlockGridRatio}x boundary ratio`,
+        },
+        {
+          label: "Noise floor (Laplacian)",
+          value: `${signalForensics.noiseFloorSigma} sigma · Edge energy ${signalForensics.edgeSharpness}`,
+        },
+        { label: "LSB bit-plane entropy", value: `${signalForensics.lsbEntropyBits} bits/bit` },
+        {
+          label: "Dynamic range & clipping",
+          value: `${signalForensics.dynamicRange} · Dark ${signalForensics.clippedShadowPercent}% / Bright ${signalForensics.clippedHighlightPercent}%`,
+        },
+      );
+    } else if (hasDimensions && file.size > 0) {
+      const bpp = (file.size * 8) / (finalWidth * finalHeight);
+      forensicsSection.values.push({
+        label: "Pixel density (bitrate)",
+        value: `${bpp.toFixed(2)} bpp (${((finalWidth * finalHeight * 3) / file.size).toFixed(1)}:1 vs 24-bit raw)`,
+      });
+    }
+  }
+
+  const hasMetadataProvenanceTags = allTags.some((t) =>
+    /\b(EXIF|GPS|Dates|Device|Signatures|AI|General|Embedded Text)\b/i.test(t.category),
+  );
+  const zeroHeaderDiagnosis = !hasMetadataProvenanceTags
+    ? buildZeroHeaderDiagnosis({
+        format,
+        ...(signalForensics ? { signal: signalForensics } : {}),
+        trailingBytes: containerDetails.trailingBytes,
+      })
+    : undefined;
+
   return {
     mediaKind: "image",
     filename,
@@ -2121,6 +2667,8 @@ export async function analyzeImage(
       palette: colors.palette,
       histogram: colors.histogram,
     },
+    ...(signalForensics ? { signalForensics } : {}),
+    ...(zeroHeaderDiagnosis ? { zeroHeaderDiagnosis } : {}),
     thumbnail,
     thumbnailType: "image/jpeg",
     clearCopyNote:
@@ -2134,7 +2682,7 @@ const NEUTRAL_JFIF_SEGMENT = new Uint8Array([
 ]);
 
 const ALLOWED_PNG_CHUNKS = new Set(["IHDR", "PLTE", "tRNS", "IDAT", "IEND"]);
-const STRIPPED_WEBP_CHUNKS = new Set(["EXIF", "XMP ", "ICCP"]);
+const STRIPPED_WEBP_CHUNKS = new Set(["EXIF", "XMP ", "ICCP", "C2PA", "JUMB"]);
 
 function concatByteArrays(parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
   let total = 0;

@@ -348,6 +348,66 @@ function appendReportPages(
     cursorY -= 58;
   }
 
+  // Standard Pixel & Signal Forensics Summary (when computed)
+  if (report.zeroHeaderDiagnosis || report.signalForensics) {
+    ensureSpace(44);
+    drawText(current.commands, MARGIN_X, cursorY, "PIXEL & SIGNAL FORENSICS LAB", {
+      font: "F2",
+      size: 9.5,
+      color: "0.094 0.278 0.216",
+    });
+    cursorY -= 6;
+    current.commands.push(
+      `0.094 0.278 0.216 RG 0.8 w ${MARGIN_X} ${cursorY.toFixed(2)} m ${(PAGE_WIDTH - MARGIN_X).toFixed(2)} ${cursorY.toFixed(2)} l S`,
+    );
+    cursorY -= 14;
+    if (report.zeroHeaderDiagnosis) {
+      const diagLines = wrapText(report.zeroHeaderDiagnosis, 90);
+      ensureSpace(diagLines.length * 11 + 6);
+      for (const line of diagLines) {
+        drawText(current.commands, MARGIN_X, cursorY, line, {
+          font: "F1",
+          size: 8.1,
+          color: "0.35 0.24 0.12",
+        });
+        cursorY -= 11;
+      }
+      cursorY -= 4;
+    }
+    if (report.signalForensics) {
+      const sf = report.signalForensics;
+      const sigRows: Array<[string, string]> = [
+        [
+          "ELA Q90 (Mean / Peak)",
+          `${sf.elaMeanDelta} / ${sf.elaMaxDelta} (${sf.elaHighRegionPercent}% high-error)`,
+        ],
+        ["8x8 JPEG Block Grid", `${sf.jpegBlockGridRatio}x boundary ratio`],
+        ["Noise Floor / Edge", `${sf.noiseFloorSigma} sigma | Edge sharpness ${sf.edgeSharpness}`],
+        ["LSB Bit-Plane Entropy", `${sf.lsbEntropyBits} bits/bit`],
+        ["Pixel Bitrate", `${sf.bitsPerPixel} (${sf.compressionRatio})`],
+        [
+          "Dynamic Range & Clipping",
+          `${sf.dynamicRange} | Dark ${sf.clippedShadowPercent}% / Bright ${sf.clippedHighlightPercent}%`,
+        ],
+      ];
+      for (const [k, v] of sigRows) {
+        ensureSpace(14);
+        drawText(current.commands, MARGIN_X, cursorY, k, {
+          font: "F2",
+          size: 8,
+          color: "0.32 0.36 0.34",
+        });
+        drawText(current.commands, MARGIN_X + 150, cursorY, v, {
+          font: "F1",
+          size: 8.1,
+          color: "0.14 0.16 0.15",
+        });
+        cursorY -= 12;
+      }
+      cursorY -= 6;
+    }
+  }
+
   // Chronological XMP / Photoshop Editing History Timeline (when present)
   if (report.historyTimeline.length > 0) {
     ensureSpace(36);

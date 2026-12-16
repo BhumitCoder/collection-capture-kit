@@ -161,4 +161,37 @@ describe("video forensics & lossless metadata scrubber", () => {
     expect(stripped.byteLength).toBe(webm.byteLength);
     expect(new TextDecoder("latin1").decode(stripped)).not.toContain("Chrome");
   });
+
+  it("extracts & scrubs AVI RIFF LIST INFO encoder tags losslessly", async () => {
+    const enc = new TextEncoder();
+    const isftVal = enc.encode("Lavf60.3.100\0\0"); // 14 bytes (even)
+    // RIFF....AVI LIST <sz> INFO ISFT <14> <isftVal>
+    const listSz = 4 + 8 + isftVal.byteLength;
+    const total = 12 + 8 + listSz;
+    const avi = new Uint8Array(total);
+    const dv = new DataView(avi.buffer);
+    avi.set(enc.encode("RIFF"), 0);
+    dv.setUint32(4, total - 8, true);
+    avi.set(enc.encode("AVI "), 8);
+    avi.set(enc.encode("LIST"), 12);
+    dv.setUint32(16, listSz, true);
+    avi.set(enc.encode("INFO"), 20);
+    avi.set(enc.encode("ISFT"), 24);
+    dv.setUint32(28, isftVal.byteLength, true);
+    avi.set(isftVal, 32);
+
+    expect(detectVideoFormat(avi)).toBe("AVI");
+    const report = await analyzeImage(new Blob([avi], { type: "video/x-msvideo" }), "sample.avi");
+    expect(report.allTags).toContainEqual({
+      key: "AVI Software / Encoder (ISFT)",
+      value: "Lavf60.3.100",
+      category: "Device & editing",
+    });
+    expect(report.sections.some((s) => s.title === "Video forensics")).toBe(true);
+    expect(report.sections.some((s) => s.title === "AI & C2PA indicators")).toBe(true);
+
+    const cleanAvi = stripVideoContainerMetadata(avi, "video/x-msvideo");
+    expect(cleanAvi.byteLength).toBe(avi.byteLength);
+    expect(new TextDecoder("latin1").decode(cleanAvi)).not.toContain("Lavf60");
+  });
 });

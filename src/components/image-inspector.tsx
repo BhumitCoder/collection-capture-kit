@@ -216,11 +216,18 @@ export function ImageInspector({
   }, []);
 
   const recordHistoryReport = useCallback((report: ImageAuditReport) => {
-    const serializable: Omit<ImageAuditReport, "thumbnail"> & { thumbnail?: undefined } = {
+    const cleanSignal = report.signalForensics ? { ...report.signalForensics } : undefined;
+    if (cleanSignal) {
+      Reflect.deleteProperty(cleanSignal, "elaHeatmapUrl");
+      Reflect.deleteProperty(cleanSignal, "noiseMapUrl");
+      Reflect.deleteProperty(cleanSignal, "lsbMapUrl");
+    }
+    const serializable: Omit<ImageAuditReport, "thumbnail"> = {
       ...report,
-      thumbnail: undefined,
+      ...(cleanSignal ? { signalForensics: cleanSignal } : {}),
     };
-    delete serializable.thumbnail;
+    Reflect.deleteProperty(serializable, "thumbnail");
+    Reflect.deleteProperty(serializable, "filmstripFrames");
     const item: SavedAuditHistoryItem = {
       id: `${report.cryptographicHash}-${Date.now()}`,
       savedAt: new Date().toISOString(),
@@ -1383,6 +1390,13 @@ export function ImageInspector({
 
                   {report ? (
                     <>
+                      {report.zeroHeaderDiagnosis && (
+                        <div className="audit-zero-banner" role="note">
+                          <strong>Stripped-Header Forensic Explanation:</strong>{" "}
+                          {report.zeroHeaderDiagnosis}
+                        </div>
+                      )}
+
                       <div className="audit-color-summary">
                         <div className="audit-color-title">
                           <strong>Color analysis</strong>
@@ -1415,6 +1429,107 @@ export function ImageInspector({
                           ))}
                         </div>
                       </div>
+
+                      {report.signalForensics && (
+                        <div className="audit-signal-lab">
+                          <div className="audit-timeline-head">
+                            <strong>Standard Pixel &amp; Signal Forensics Lab</strong>
+                            <span>{report.signalForensics.summaryNote}</span>
+                          </div>
+                          <div className="audit-signal-metrics">
+                            <div>
+                              <span>ELA Q90 (Mean / Peak)</span>
+                              <strong>
+                                {report.signalForensics.elaMeanDelta} /{" "}
+                                {report.signalForensics.elaMaxDelta}
+                              </strong>
+                            </div>
+                            <div>
+                              <span>8x8 JPEG Block Grid</span>
+                              <strong>{report.signalForensics.jpegBlockGridRatio}x</strong>
+                            </div>
+                            <div>
+                              <span>Noise Floor / Edge</span>
+                              <strong>
+                                {report.signalForensics.noiseFloorSigma}σ ·{" "}
+                                {report.signalForensics.edgeSharpness}
+                              </strong>
+                            </div>
+                            <div>
+                              <span>LSB Entropy</span>
+                              <strong>{report.signalForensics.lsbEntropyBits} bits</strong>
+                            </div>
+                            <div>
+                              <span>Pixel Bitrate</span>
+                              <strong>{report.signalForensics.bitsPerPixel}</strong>
+                            </div>
+                            <div>
+                              <span>Dynamic Range</span>
+                              <strong>{report.signalForensics.dynamicRange}</strong>
+                            </div>
+                          </div>
+                          {(report.signalForensics.elaHeatmapUrl ||
+                            report.signalForensics.noiseMapUrl ||
+                            report.signalForensics.lsbMapUrl) && (
+                            <div className="audit-signal-maps">
+                              {report.signalForensics.elaHeatmapUrl && (
+                                <figure>
+                                  <img
+                                    src={report.signalForensics.elaHeatmapUrl}
+                                    alt={`ELA heatmap for ${entry.filename}`}
+                                  />
+                                  <figcaption>
+                                    Error Level Analysis (Q90 ·{" "}
+                                    {report.signalForensics.elaHighRegionPercent}% high-delta)
+                                  </figcaption>
+                                </figure>
+                              )}
+                              {report.signalForensics.noiseMapUrl && (
+                                <figure>
+                                  <img
+                                    src={report.signalForensics.noiseMapUrl}
+                                    alt={`Noise residual map for ${entry.filename}`}
+                                  />
+                                  <figcaption>
+                                    Laplacian Noise Residual (
+                                    {report.signalForensics.noiseFloorSigma}σ floor)
+                                  </figcaption>
+                                </figure>
+                              )}
+                              {report.signalForensics.lsbMapUrl && (
+                                <figure>
+                                  <img
+                                    src={report.signalForensics.lsbMapUrl}
+                                    alt={`LSB bit-plane map for ${entry.filename}`}
+                                  />
+                                  <figcaption>
+                                    LSB Bit-Plane (Entropy {report.signalForensics.lsbEntropyBits}b)
+                                  </figcaption>
+                                </figure>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {report.filmstripFrames && report.filmstripFrames.length > 0 && (
+                        <div className="audit-filmstrip">
+                          <div className="audit-timeline-head">
+                            <strong>Video Timeline Keyframe Filmstrip</strong>
+                            <span>Start · Midpoint · End sampled frames</span>
+                          </div>
+                          <div className="audit-filmstrip-grid">
+                            {report.filmstripFrames.map((src, idx) => (
+                              <figure key={idx}>
+                                <img src={src} alt={`Frame ${idx + 1} of ${entry.filename}`} />
+                                <figcaption>
+                                  {idx === 0 ? "5% Start" : idx === 1 ? "50% Mid" : "90% End"}
+                                </figcaption>
+                              </figure>
+                            ))}
+                          </div>
+                        </div>
+                      )}
 
                       {report.historyTimeline.length > 0 && (
                         <div className="audit-timeline-block">
