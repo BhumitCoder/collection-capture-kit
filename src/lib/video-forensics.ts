@@ -1046,6 +1046,20 @@ export function stripVideoContainerMetadata(
         }
       }
     }
+  } else if (format === "WebM" || format === "MKV") {
+    // Scrub MuxingApp (4D 80) & WritingApp (57 41) EBML strings with ASCII spaces to preserve offsets
+    const limit = Math.min(output.length, 64_000);
+    for (let i = 0; i + 4 < limit; i += 1) {
+      if (
+        (output[i] === 0x4d && output[i + 1] === 0x80) ||
+        (output[i] === 0x57 && output[i + 1] === 0x41)
+      ) {
+        const vLen = (output[i + 2] ?? 0) & 0x7f;
+        if (vLen > 1 && vLen < 80 && i + 3 + vLen <= output.length) {
+          output.fill(0x20, i + 3, i + 3 + vLen);
+        }
+      }
+    }
   }
   return output;
 }

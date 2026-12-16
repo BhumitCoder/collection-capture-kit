@@ -654,6 +654,7 @@ export function ImageInspector({
     try {
       const { default: JSZip } = await import("jszip");
       const zip = new JSZip();
+      const usedNames = new Set<string>();
       let done = 0;
       let failed = 0;
 
@@ -662,11 +663,20 @@ export function ImageInspector({
           const cleanCopy = await createMetadataFreeCopy(entry.file, entry.file.type, {
             outputFormat: cleanFormat,
           });
-          const outName = metadataFreeFilename(
+          let outName = metadataFreeFilename(
             entry.filename,
             cleanCopy.type || entry.file.type,
             startingPrefix,
           );
+          if (usedNames.has(outName)) {
+            const dotIdx = outName.lastIndexOf(".");
+            const base = dotIdx > 0 ? outName.slice(0, dotIdx) : outName;
+            const ext = dotIdx > 0 ? outName.slice(dotIdx) : "";
+            let n = 2;
+            while (usedNames.has(`${base}-${String(n).padStart(2, "0")}${ext}`)) n += 1;
+            outName = `${base}-${String(n).padStart(2, "0")}${ext}`;
+          }
+          usedNames.add(outName);
           const buffer = await cleanCopy.arrayBuffer();
           zip.file(outName, buffer, { date: new Date(Date.UTC(2000, 0, 1)) });
           done += 1;

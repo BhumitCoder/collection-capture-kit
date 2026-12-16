@@ -94,7 +94,11 @@ export function detectImageFormat(bytes: Uint8Array, mimeType = ""): string {
     return "WebP";
   }
   if (String.fromCharCode(...bytes.slice(0, 3)) === "GIF") return "GIF";
-  if (String.fromCharCode(...bytes.slice(4, 12)) === "ftypavif") return "AVIF";
+  const ftyp = String.fromCharCode(...bytes.slice(4, 12));
+  if (ftyp === "ftypavif" || ftyp === "ftypavis") return "AVIF";
+  if (ftyp === "ftypheic" || ftyp === "ftypheix" || ftyp === "ftypmif1" || ftyp === "ftypmsf1") {
+    return "HEIC";
+  }
   if (mimeType.startsWith("image/")) return mimeType.slice(6).toUpperCase();
   return "Unknown";
 }
@@ -655,6 +659,7 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
   let trailingBytes = 0;
 
   if (format === "JPEG" && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    const iccChunks: Array<{ seq: number; data: Uint8Array }> = [];
     let offset = 2;
     while (offset + 1 < bytes.length) {
       while (offset < bytes.length && bytes[offset] !== 0xff) offset += 1;
@@ -813,6 +818,11 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
             category: "Embedded Text",
           });
         }
+      } else if (marker === 0xe2 && payload.length > 14) {
+        const iccHeader = new TextDecoder("latin1").decode(payload.subarray(0, 12));
+        if (iccHeader === "ICC_PROFILE\0") {
+          iccChunks.push({ seq: payload[12] ?? 1, data: payload.subarray(14) });
+        }
       } else if (marker === 0xeb) {
         const sig = new TextDecoder("latin1").decode(
           payload.subarray(0, Math.min(32, payload.length)),
@@ -829,6 +839,17 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
         break;
       }
       offset += segmentLength;
+    }
+    if (iccChunks.length > 0) {
+      iccChunks.sort((a, b) => a.seq - b.seq);
+      const totalIcc = iccChunks.reduce((sum, c) => sum + c.data.byteLength, 0);
+      const mergedIcc = new Uint8Array(totalIcc);
+      let pos = 0;
+      for (const c of iccChunks) {
+        mergedIcc.set(c.data, pos);
+        pos += c.data.byteLength;
+      }
+      textEntries.push(...parseIccProfileBytes(mergedIcc));
     }
   } else if (format === "PNG" && bytes.length >= 8) {
     let offset = 8;
@@ -1021,6 +1042,68 @@ export function extractContainerDetails(bytes: Uint8Array, format: string): Cont
       textEntries.push({
         key: "WebP Animation Frames",
         value: `${anmfCount} frame(s)`,
+        category: "Container",
+      });
+    }
+  } else if (format === "GIF" && bytes.length >= 14) {
+    const gifVer = String.fromCharCode(...bytes.slice(0, 6));
+    const packed = bytes[10] ?? 0;
+    const gctSize = packed & 0x80 ? 3 * (1 << ((packed & 0x07) + 1)) : 0;
+    encoding = `${gifVer} (${(packed & 0x07) + 1}-bit color depth)`;
+    let pos = 13 + gctSize;
+    let frames = 0;
+    while (pos < bytes.length) {
+      const b = bytes[pos] ?? 0x3b;
+      if (b === 0x3b) break;
+      if (b === 0x2c && pos + 10 <= bytes.length) {
+        frames += 1;
+        const lPacked = bytes[pos + 9] ?? 0;
+        const lctSize = lPacked & 0x80 ? 3 * (1 << ((lPacked & 0x07) + 1)) : 0;
+        pos += 10 + lctSize + 1;
+        while (pos < bytes.length) {
+          const sbLen = bytes[pos] ?? 0;
+          pos += 1 + sbLen;
+          if (sbLen === 0) break;
+        }
+      } else if (b === 0x21 && pos + 2 < bytes.length) {
+        const label = bytes[pos + 1] ?? 0;
+        pos += 2;
+        if (label === 0xfe) {
+          const commentParts: string[] = [];
+          while (pos < bytes.length) {
+            const sbLen = bytes[pos] ?? 0;
+            pos += 1;
+            if (sbLen === 0) break;
+            commentParts.push(
+              new TextDecoder("utf-8", { fatal: false }).decode(
+                bytes.subarray(pos, Math.min(bytes.length, pos + sbLen)),
+              ),
+            );
+            pos += sbLen;
+          }
+          const cText = commentParts.join("").trim();
+          if (cText) {
+            textEntries.push({
+              key: "GIF Comment (0xFE)",
+              value: cText,
+              category: "Embedded Text",
+            });
+          }
+        } else {
+          while (pos < bytes.length) {
+            const sbLen = bytes[pos] ?? 0;
+            pos += 1 + sbLen;
+            if (sbLen === 0) break;
+          }
+        }
+      } else {
+        break;
+      }
+    }
+    if (frames > 0) {
+      textEntries.push({
+        key: "GIF Animation Frames",
+        value: `${frames} frame(s)`,
         category: "Container",
       });
     }
@@ -1518,7 +1601,12 @@ export async function fetchImageForInspection(
   let fetchedViaProxy = false;
 
   try {
-    const direct = await fetch(parsed.toString(), signal ? { signal } : undefined);
+    const direct = await fetch(parsed.toString(), {
+      ...(signal ? { signal } : {}),
+      headers: {
+        Accept: "image/jpeg,image/png,image/heic,image/tiff,video/mp4,video/quicktime,*/*;q=0.5",
+      },
+    });
     if (direct.ok) response = direct;
   } catch (cause) {
     if (signal?.aborted || (cause instanceof Error && cause.name === "AbortError")) {
@@ -1591,17 +1679,22 @@ async function extractCompressedPngTextChunks(
     return results;
   }
 
-  const inflateZlib = async (compressed: Uint8Array): Promise<string> => {
+  const inflateRaw = async (compressed: Uint8Array): Promise<Uint8Array | null> => {
     try {
       const ds = new DecompressionStream("deflate");
       const writer = ds.writable.getWriter();
       await writer.write(new Uint8Array(compressed));
       await writer.close();
       const outBuf = await new Response(ds.readable).arrayBuffer();
-      return new TextDecoder("utf-8", { fatal: false }).decode(outBuf).trim();
+      return new Uint8Array(outBuf);
     } catch {
-      return "";
+      return null;
     }
+  };
+
+  const inflateZlib = async (compressed: Uint8Array): Promise<string> => {
+    const raw = await inflateRaw(compressed);
+    return raw ? new TextDecoder("utf-8", { fatal: false }).decode(raw).trim() : "";
   };
 
   let offset = 8;
@@ -1634,6 +1727,14 @@ async function extractCompressedPngTextChunks(
         const val = await inflateZlib(payload.subarray(pos));
         if (key && val) {
           results.push({ key: `PNG iTXt · ${key}`, value: val, category: "Embedded Text" });
+        }
+      }
+    } else if (type === "iCCP" && payload.length > 2) {
+      const nullIdx = payload.indexOf(0);
+      if (nullIdx > 0 && (payload[nullIdx + 1] ?? 1) === 0) {
+        const iccBytes = await inflateRaw(payload.subarray(nullIdx + 2));
+        if (iccBytes) {
+          results.push(...parseIccProfileBytes(iccBytes));
         }
       }
     } else if (type === "IEND") {
@@ -2269,6 +2370,58 @@ export function stripSvgMetadata(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
   return concatByteArrays([encoded]);
 }
 
+export function stripGifMetadata(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  if (bytes.length < 14 || String.fromCharCode(...bytes.slice(0, 3)) !== "GIF") {
+    return concatByteArrays([bytes]);
+  }
+  const packed = bytes[10] ?? 0;
+  const gctSize = packed & 0x80 ? 3 * (1 << ((packed & 0x07) + 1)) : 0;
+  const headerEnd = 13 + gctSize;
+  if (headerEnd > bytes.length) return concatByteArrays([bytes]);
+
+  const parts: Uint8Array[] = [bytes.subarray(0, headerEnd)];
+  let pos = headerEnd;
+
+  while (pos < bytes.length) {
+    const b = bytes[pos] ?? 0x3b;
+    if (b === 0x3b) {
+      parts.push(new Uint8Array([0x3b]));
+      break;
+    }
+    if (b === 0x2c && pos + 10 <= bytes.length) {
+      const start = pos;
+      const lPacked = bytes[pos + 9] ?? 0;
+      const lctSize = lPacked & 0x80 ? 3 * (1 << ((lPacked & 0x07) + 1)) : 0;
+      pos += 10 + lctSize + 1;
+      while (pos < bytes.length) {
+        const sbLen = bytes[pos] ?? 0;
+        pos += 1 + sbLen;
+        if (sbLen === 0) break;
+      }
+      parts.push(bytes.subarray(start, Math.min(bytes.length, pos)));
+    } else if (b === 0x21 && pos + 2 < bytes.length) {
+      const start = pos;
+      const label = bytes[pos + 1] ?? 0;
+      const isAppExt = label === 0xff && pos + 14 <= bytes.length;
+      const appId = isAppExt ? String.fromCharCode(...bytes.slice(pos + 3, pos + 14)) : "";
+      pos += 2;
+      while (pos < bytes.length) {
+        const sbLen = bytes[pos] ?? 0;
+        pos += 1 + sbLen;
+        if (sbLen === 0) break;
+      }
+      // Strip GIF Comments (0xFE) and XMP DataXMP blocks while keeping animations intact
+      if (label !== 0xfe && appId !== "XMP DataXMP") {
+        parts.push(bytes.subarray(start, Math.min(bytes.length, pos)));
+      }
+    } else {
+      parts.push(bytes.subarray(pos));
+      break;
+    }
+  }
+  return concatByteArrays(parts);
+}
+
 export function stripImageContainerMetadata(
   bytes: Uint8Array,
   mimeType = "",
@@ -2277,6 +2430,7 @@ export function stripImageContainerMetadata(
   if (format === "JPEG") return stripJpegMetadata(bytes);
   if (format === "PNG") return stripPngMetadata(bytes);
   if (format === "WebP") return stripWebpMetadata(bytes);
+  if (format === "GIF") return stripGifMetadata(bytes);
   if (mimeType.toLowerCase().includes("image/svg")) return stripSvgMetadata(bytes);
   return concatByteArrays([bytes]);
 }
@@ -2287,6 +2441,7 @@ function mimeTypeFromFormat(format: string, fallback: string): string {
   if (format === "WebP") return "image/webp";
   if (format === "GIF") return "image/gif";
   if (format === "AVIF") return "image/avif";
+  if (format === "HEIC") return "image/heic";
   return fallback || "image/png";
 }
 

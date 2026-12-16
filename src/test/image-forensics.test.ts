@@ -12,6 +12,7 @@ import {
   injectCleanBrandOwnership,
   metadataFreeFilename,
   sanitizeImageBytes,
+  stripGifMetadata,
   stripJpegMetadata,
   stripPngMetadata,
   stripSvgMetadata,
@@ -516,5 +517,39 @@ describe("image file inspection helpers", () => {
     );
     expect(report.sections.find((s) => s.title === "EXIF & camera")?.values.length).toBe(1);
     expect(report.sections.find((s) => s.title === "Dates & times")?.values.length).toBe(1);
+  });
+
+  it("extracts GIF comments and strips GIF Comment & XMP blocks cleanly while keeping frames", () => {
+    // GIF89a (no GCT) + Comment Extension (0x21 0xFE "Created in GIMP") + Trailer (0x3B)
+    const comment = new TextEncoder().encode("Created in GIMP");
+    const gif = new Uint8Array([
+      0x47,
+      0x49,
+      0x46,
+      0x38,
+      0x39,
+      0x61,
+      1,
+      0,
+      1,
+      0,
+      0,
+      0,
+      0,
+      0x21,
+      0xfe,
+      comment.byteLength,
+      ...comment,
+      0x00,
+      0x3b,
+    ]);
+    const details = extractContainerDetails(gif, "GIF");
+    expect(details.textEntries).toContainEqual({
+      key: "GIF Comment (0xFE)",
+      value: "Created in GIMP",
+      category: "Embedded Text",
+    });
+    const cleanGif = stripGifMetadata(gif);
+    expect(extractContainerDetails(cleanGif, "GIF").textEntries).toHaveLength(0);
   });
 });

@@ -121,4 +121,44 @@ describe("video forensics & lossless metadata scrubber", () => {
     expect(reReport.allTags.some((t) => t.value.includes("21.1702"))).toBe(false);
     expect(reReport.allTags.some((t) => /CreationDate|ModifyDate/i.test(t.key))).toBe(false);
   });
+
+  it("extracts & scrubs WebM EBML MuxingApp and WritingApp losslessly", async () => {
+    const appName = new TextEncoder().encode("Chrome");
+    const webm = new Uint8Array([
+      0x1a,
+      0x45,
+      0xdf,
+      0xa3,
+      0x01,
+      0x00,
+      0x00,
+      0x00,
+      0x42,
+      0x82,
+      0x84,
+      0x77,
+      0x65,
+      0x62,
+      0x6d, // "webm"
+      0x4d,
+      0x80,
+      0x80 | appName.byteLength,
+      ...appName, // MuxingApp: Chrome
+      0x57,
+      0x41,
+      0x80 | appName.byteLength,
+      ...appName, // WritingApp: Chrome
+    ]);
+    expect(detectVideoFormat(webm)).toBe("WebM");
+    const report = await analyzeImage(new Blob([webm], { type: "video/webm" }), "clip.webm");
+    expect(report.allTags).toContainEqual({
+      key: "Muxing App",
+      value: "Chrome",
+      category: "Device & editing",
+    });
+
+    const stripped = stripVideoContainerMetadata(webm, "video/webm");
+    expect(stripped.byteLength).toBe(webm.byteLength);
+    expect(new TextDecoder("latin1").decode(stripped)).not.toContain("Chrome");
+  });
 });
