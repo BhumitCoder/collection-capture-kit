@@ -3870,9 +3870,36 @@ function makePngTextChunk(keyword: string, value: string): Uint8Array {
   return chunk;
 }
 
+function buildCleanBrandXmpXml(meta: CleanBrandOwnership): string {
+  return (
+    `<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?>` +
+    `<x:xmpmeta xmlns:x="adobe:ns:meta/">` +
+    `<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">` +
+    `<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmpRights="http://ns.adobe.com/xap/1.0/rights/" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/">` +
+    `<dc:title>${escapeXmpValue(meta.title)}</dc:title>` +
+    `<dc:description>${escapeXmpValue(meta.description)}</dc:description>` +
+    `<dc:creator>${escapeXmpValue(meta.brandName)}</dc:creator>` +
+    `<photoshop:Credit>${escapeXmpValue(meta.brandName)}</photoshop:Credit>` +
+    `<dc:rights>${escapeXmpValue(meta.copyright)}</dc:rights>` +
+    `<xmpRights:WebStatement>${escapeXmpValue(meta.url)}</xmpRights:WebStatement>` +
+    `</rdf:Description></rdf:RDF></x:xmpmeta>` +
+    `<?xpacket end="w"?>`
+  );
+}
+
+function makeWebpChunk(fourCC: string, payload: Uint8Array): Uint8Array {
+  const paddedLen = payload.byteLength + (payload.byteLength % 2);
+  const out = new Uint8Array(8 + paddedLen);
+  out.set(new TextEncoder().encode(fourCC.slice(0, 4)), 0);
+  writeUint32LE(out, 4, payload.byteLength);
+  out.set(payload, 8);
+  return out;
+}
+
 /**
  * Injects clean brand-only SEO ownership metadata (Title, Description, Creator, Copyright)
- * AFTER all source/camera/editing history has been stripped. Zero GPS, zero camera, zero history.
+ * into JPEG, PNG, and WebP outputs AFTER all source/camera/editing history has been stripped.
+ * Zero GPS, zero camera, zero history.
  */
 export function injectCleanBrandOwnership(
   bytes: Uint8Array,
@@ -3881,21 +3908,8 @@ export function injectCleanBrandOwnership(
 ): Uint8Array<ArrayBuffer> {
   const format = detectImageFormat(bytes, mimeType);
   if (format === "JPEG" && bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
-    const xmpXml =
-      `<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?>` +
-      `<x:xmpmeta xmlns:x="adobe:ns:meta/">` +
-      `<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">` +
-      `<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmpRights="http://ns.adobe.com/xap/1.0/rights/" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/">` +
-      `<dc:title>${escapeXmpValue(meta.title)}</dc:title>` +
-      `<dc:description>${escapeXmpValue(meta.description)}</dc:description>` +
-      `<dc:creator>${escapeXmpValue(meta.brandName)}</dc:creator>` +
-      `<photoshop:Credit>${escapeXmpValue(meta.brandName)}</photoshop:Credit>` +
-      `<dc:rights>${escapeXmpValue(meta.copyright)}</dc:rights>` +
-      `<xmpRights:WebStatement>${escapeXmpValue(meta.url)}</xmpRights:WebStatement>` +
-      `</rdf:Description></rdf:RDF></x:xmpmeta>` +
-      `<?xpacket end="w"?>`;
     const header = new TextEncoder().encode("http://ns.adobe.com/xap/1.0/\0");
-    const body = new TextEncoder().encode(xmpXml);
+    const body = new TextEncoder().encode(buildCleanBrandXmpXml(meta));
     const segmentLen = 2 + header.length + body.length;
     if (segmentLen <= 65535) {
       const app1 = new Uint8Array(2 + segmentLen);
@@ -3926,6 +3940,83 @@ export function injectCleanBrandOwnership(
         bytes.subarray(afterIhdr),
       ]);
     }
+  }
+
+  if (format === "WebP" && bytes.length >= 20) {
+    const xmpBytes = new TextEncoder().encode(buildCleanBrandXmpXml(meta));
+    const xmpChunk = makeWebpChunk("XMP ", xmpBytes);
+    const bodyChunks: Uint8Array[] = [];
+    let hasVp8x = false;
+    let width = 0;
+    let height = 0;
+    let hasAlpha = false;
+    let offset = 12;
+
+    while (offset + 8 <= bytes.length) {
+      const fourCC = String.fromCharCode(...bytes.slice(offset, offset + 4));
+      const len = readUint32LE(bytes, offset + 4);
+      const chunkTotal = 8 + len + (len % 2);
+      if (offset + 8 + len > bytes.length) break;
+      const chunkEnd = Math.min(bytes.length, offset + chunkTotal);
+      const payload = bytes.subarray(offset + 8, offset + 8 + len);
+
+      if (fourCC === "XMP ") {
+        offset = chunkEnd;
+        continue;
+      }
+      if (fourCC === "VP8X" && len >= 10) {
+        hasVp8x = true;
+        const copy = bytes.slice(offset, chunkEnd);
+        copy[8] = (copy[8] ?? 0) | 0x04; // Set XMP flag
+        bodyChunks.push(copy);
+      } else {
+        if (
+          fourCC === "VP8 " &&
+          payload.length >= 10 &&
+          payload[3] === 0x9d &&
+          payload[4] === 0x01 &&
+          payload[5] === 0x2a
+        ) {
+          width = ((payload[6] ?? 0) | ((payload[7] ?? 0) << 8)) & 0x3fff;
+          height = ((payload[8] ?? 0) | ((payload[9] ?? 0) << 8)) & 0x3fff;
+        } else if (fourCC === "VP8L" && payload.length >= 5 && payload[0] === 0x2f) {
+          const bits =
+            ((payload[1] ?? 0) |
+              ((payload[2] ?? 0) << 8) |
+              ((payload[3] ?? 0) << 16) |
+              ((payload[4] ?? 0) << 24)) >>>
+            0;
+          width = (bits & 0x3fff) + 1;
+          height = ((bits >>> 14) & 0x3fff) + 1;
+          hasAlpha = ((bits >>> 28) & 1) === 1;
+        } else if (fourCC === "ALPH") {
+          hasAlpha = true;
+        }
+        bodyChunks.push(bytes.subarray(offset, chunkEnd));
+      }
+      offset = chunkEnd;
+    }
+
+    if (!hasVp8x && width > 0 && height > 0) {
+      const vp8xPayload = new Uint8Array(10);
+      vp8xPayload[0] = 0x04 | (hasAlpha ? 0x10 : 0x00);
+      const wM1 = width - 1;
+      const hM1 = height - 1;
+      vp8xPayload[4] = wM1 & 0xff;
+      vp8xPayload[5] = (wM1 >>> 8) & 0xff;
+      vp8xPayload[6] = (wM1 >>> 16) & 0xff;
+      vp8xPayload[7] = hM1 & 0xff;
+      vp8xPayload[8] = (hM1 >>> 8) & 0xff;
+      vp8xPayload[9] = (hM1 >>> 16) & 0xff;
+      bodyChunks.unshift(makeWebpChunk("VP8X", vp8xPayload));
+    }
+
+    const header = new Uint8Array(12);
+    header.set(new TextEncoder().encode("RIFF"), 0);
+    header.set(new TextEncoder().encode("WEBP"), 8);
+    const merged = concatByteArrays([header, ...bodyChunks, xmpChunk]);
+    writeUint32LE(merged, 4, merged.byteLength - 8);
+    return merged;
   }
 
   return concatByteArrays([bytes]);

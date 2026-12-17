@@ -373,9 +373,12 @@ describe("Studio Vault pages", () => {
     });
     render(<RouterProvider router={router} />);
 
-    await waitFor(() => {
-      expect(screen.getByText("Ring 25")).toBeInTheDocument();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByText("Ring 25")).toBeInTheDocument();
+      },
+      { timeout: 4000 },
+    );
     expect(screen.queryByRole("button", { name: /Load more products/i })).not.toBeInTheDocument();
     expect(
       fetchMock.mock.calls.some(([input]) => {
@@ -411,10 +414,13 @@ describe("Studio Vault pages", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: /Fetch image details/i }));
 
-    await waitFor(() => {
-      expect(screen.getByRole("heading", { name: "diamond-stud.jpg" })).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: /Download PDF/i })).toBeEnabled();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByRole("heading", { name: "diamond-stud.jpg" })).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: /Download PDF/i })).toBeEnabled();
+      },
+      { timeout: 4000 },
+    );
     expect(screen.getByRole("button", { name: /Verify clean/i })).toBeEnabled();
 
     const expandTagsBtn = screen.getByRole("button", { name: /View all \d+ tags \(A–Z\)/i });

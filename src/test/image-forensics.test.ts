@@ -432,6 +432,31 @@ describe("image file inspection helpers", () => {
     expect(xmp.fields).toContainEqual({ key: "dc:title", value: "Emerald Solitaire Ring" });
     expect(xmp.fields).toContainEqual({ key: "photoshop:Credit", value: "My Luxury Brand" });
     expect(xmp.fields).toContainEqual({ key: "dc:rights", value: "© 2026 My Luxury Brand" });
+
+    // Bare VP8 WebP (640x480) receives VP8X (XMP flag 0x04) + XMP chunk with zero camera/history tags
+    const enc = new TextEncoder();
+    const cleanWebp = new Uint8Array(30);
+    cleanWebp.set(enc.encode("RIFF"), 0);
+    cleanWebp[4] = 22;
+    cleanWebp.set(enc.encode("WEBP"), 8);
+    cleanWebp.set(enc.encode("VP8 "), 12);
+    cleanWebp[16] = 10;
+    cleanWebp.set([0x00, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02, 0xe0, 0x01], 20);
+    const taggedWebp = injectCleanBrandOwnership(cleanWebp, "image/webp", {
+      title: "Oval Diamond Ring",
+      description: "Certified fine diamond ring",
+      brandName: "Times Jewels",
+      copyright: "© 2026 Times Jewels",
+      url: "https://timesjewels.com/products/oval-diamond-ring",
+    });
+    expect(detectImageFormat(taggedWebp, "image/webp")).toBe("WebP");
+    const webpXmp = extractXmpForensics(taggedWebp);
+    expect(webpXmp.historyTimeline).toHaveLength(0);
+    expect(webpXmp.fields).toContainEqual({ key: "dc:title", value: "Oval Diamond Ring" });
+    expect(webpXmp.fields).toContainEqual({ key: "photoshop:Credit", value: "Times Jewels" });
+    const webpStructure = extractImageStructure(taggedWebp, "WebP");
+    expect(webpStructure.some((s) => s.name === "VP8X")).toBe(true);
+    expect(webpStructure.some((s) => s.name.includes("XMP "))).toBe(true);
   });
 
   it("extracts Camera Raw (crs:*), DerivedFrom, and JPEG DQT quality + 4:2:0 subsampling", () => {
