@@ -4,7 +4,7 @@ import {
   type ImageOutputFormat,
   type ImageTransformOptions,
 } from "@/lib/image-forensics";
-import { NEUTRAL_ZIP_DATE } from "@/lib/shopify-storefront";
+import { createCurrentZipDate } from "@/lib/shopify-storefront";
 import { stripVideoContainerMetadata } from "@/lib/video-forensics";
 
 export type TreeFileStatus = "pending" | "cleaned" | "copied" | "skipped";
@@ -337,6 +337,7 @@ export async function cleanFolderTreeToZip(
 
   const { default: JSZip } = await import("jszip");
   const zip = new JSZip();
+  const exportDate = createCurrentZipDate();
 
   const total = activeItems.length;
   let done = 0;
@@ -380,7 +381,7 @@ export async function cleanFolderTreeToZip(
         zip.file(
           outputPath,
           cleanVideoBytes,
-          options.neutralizeTimestamps ? { date: NEUTRAL_ZIP_DATE } : undefined,
+          options.neutralizeTimestamps ? { date: exportDate } : undefined,
         );
         done += 1;
         cleanedImages += 1;
@@ -417,7 +418,7 @@ export async function cleanFolderTreeToZip(
         zip.file(
           outputPath,
           sanitized.bytes,
-          options.neutralizeTimestamps ? { date: NEUTRAL_ZIP_DATE } : undefined,
+          options.neutralizeTimestamps ? { date: exportDate } : undefined,
         );
         done += 1;
         cleanedImages += 1;
@@ -450,7 +451,7 @@ export async function cleanFolderTreeToZip(
         zip.file(
           outputPath,
           bytes,
-          options.neutralizeTimestamps ? { date: NEUTRAL_ZIP_DATE } : undefined,
+          options.neutralizeTimestamps ? { date: exportDate } : undefined,
         );
         done += 1;
         copiedOther += 1;
@@ -513,6 +514,12 @@ export async function cleanFolderTreeToZip(
     currentPath: "Packing clean ZIP archive…",
     phase: "archive",
   });
+
+  if (options.neutralizeTimestamps) {
+    for (const entry of Object.values(zip.files)) {
+      entry.date = exportDate;
+    }
+  }
 
   const blob = await zip.generateAsync(
     {

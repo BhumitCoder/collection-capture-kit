@@ -215,6 +215,20 @@ export const NO_CLEAN_OPTIONS: ArchiveCleanOptions = {
   brandDomain: DEFAULT_BRAND_SEO.brandDomain,
 };
 
+export function createCurrentZipDate(): Date {
+  const now = new Date();
+  return new Date(
+    Date.UTC(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate(),
+      now.getHours(),
+      now.getMinutes(),
+      now.getSeconds(),
+    ),
+  );
+}
+
 export const NEUTRAL_ZIP_DATE = new Date(Date.UTC(2000, 0, 1, 0, 0, 0));
 
 export type ExportResult = {
@@ -685,7 +699,7 @@ async function addRemoteFile(
   zip.file(
     resolvedPath,
     finalBytes,
-    options.neutralizeDate ? { date: NEUTRAL_ZIP_DATE } : undefined,
+    options.neutralizeDate ? { date: createCurrentZipDate() } : undefined,
   );
   return options.returnBytes
     ? { path: resolvedPath, cleaned, bytes: finalBytes, contentType: finalContentType }
@@ -1069,7 +1083,7 @@ export async function createProductsArchive(
         const cleanType = detail.type ?? detail.product_type ?? summary.product_type ?? null;
         const attributes = detectJewelryAttributes(cleanSeoTitle, cleanType, detail.description);
         const creativeSubline = formatCreativeSubline(attributes);
-        const zipOpts = clean.removeSourceFootprint ? { date: NEUTRAL_ZIP_DATE } : undefined;
+        const zipOpts = clean.removeSourceFootprint ? { date: createCurrentZipDate() } : undefined;
         let metaFeedRelPath = "";
         let storyRelPath = "";
         let pinterestRelPath = "";
@@ -1250,7 +1264,7 @@ export async function createProductsArchive(
   }
 
   if (includeSeoKit && seoRecords.length > 0) {
-    const zipOpts = clean.removeSourceFootprint ? { date: NEUTRAL_ZIP_DATE } : undefined;
+    const zipOpts = clean.removeSourceFootprint ? { date: createCurrentZipDate() } : undefined;
     const brandConfig = { brandName, brandDomain };
     zip.file(`${collectionFolder}/seo-kit/seo-import.csv`, buildSeoKitCsv(seoRecords), zipOpts);
     zip.file(
@@ -1293,7 +1307,7 @@ export async function createProductsArchive(
   }
 
   if (includeAdGrowthKit && adKitRecords.length > 0) {
-    const zipOpts = clean.removeSourceFootprint ? { date: NEUTRAL_ZIP_DATE } : undefined;
+    const zipOpts = clean.removeSourceFootprint ? { date: createCurrentZipDate() } : undefined;
     const brandConfig = { brandName, brandDomain };
     zip.file(
       `${collectionFolder}/ad-growth-kit/START-HERE-AD-PLAYBOOK.md`,
@@ -1347,8 +1361,9 @@ export async function createProductsArchive(
   }
 
   if (clean.removeSourceFootprint) {
+    const currentZipDate = createCurrentZipDate();
     for (const entry of Object.values(zip.files)) {
-      entry.date = NEUTRAL_ZIP_DATE;
+      entry.date = currentZipDate;
     }
   }
 
@@ -1510,7 +1525,7 @@ export async function createCollectionsArchive(
         : entry.name;
       if (!relativePath) continue;
       const fileOptions = cleanOptions?.removeSourceFootprint
-        ? { date: NEUTRAL_ZIP_DATE }
+        ? { date: createCurrentZipDate() }
         : { date: entry.date };
       combinedZip.file(
         `${collectionFolder}/${relativePath}`,

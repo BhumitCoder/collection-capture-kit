@@ -83,5 +83,12 @@ describe("Tree-structure folder cleaner", () => {
     const cleanedBytes = await archive.file("StoreA/Rings/custom-emerald.jpg")!.async("uint8array");
     const structure = extractImageStructure(cleanedBytes, "JPEG");
     expect(structure.some((s) => s.name.includes("EXIF"))).toBe(false);
+
+    // Ensure cleaned ZIP timestamps use current calendar year/date instead of year 2000
+    const now = new Date();
+    const cleanedEntry = archive.file("StoreA/Rings/custom-emerald.jpg")!;
+    expect(cleanedEntry.date.getUTCFullYear()).toBe(now.getFullYear());
+    expect(cleanedEntry.date.getUTCMonth()).toBe(now.getMonth());
+    expect(cleanedEntry.date.getUTCDate()).toBe(now.getDate());
   });
 });

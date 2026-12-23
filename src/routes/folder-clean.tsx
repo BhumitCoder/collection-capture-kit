@@ -523,7 +523,7 @@ function FolderCleanPage() {
                   setOptions((curr) => ({ ...curr, neutralizeTimestamps: event.target.checked }))
                 }
               />
-              <span>Neutralize ZIP file modification dates</span>
+              <span>Set clean ZIP file dates to current date &amp; time</span>
             </label>
           </div>
         </section>

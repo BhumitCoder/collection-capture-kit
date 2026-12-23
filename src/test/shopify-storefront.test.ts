@@ -5,6 +5,7 @@ import { extractImageStructure } from "@/lib/image-forensics";
 import {
   createProductsArchive,
   createCollectionsArchive,
+  createCurrentZipDate,
   DEFAULT_SEO_CLEAN_OPTIONS,
   FULL_CLEAN_OPTIONS,
   getArchiveDownloadFilename,
@@ -12,7 +13,6 @@ import {
   getHighResolutionImageUrl,
   getProductAssets,
   getStoreOrigin,
-  NEUTRAL_ZIP_DATE,
   NO_CLEAN_OPTIONS,
   safeAssetName,
   type ExportProgress,
@@ -283,11 +283,12 @@ describe("shopify storefront helpers", () => {
       "EOI · End of image",
     ]);
 
-    // ZIP entry timestamps neutralized
+    // ZIP entry timestamps use current date (never hardcoded year 2000) while stripping original dates
+    const expectedCurrent = createCurrentZipDate();
     for (const entry of Object.values(archive.files)) {
-      expect(entry.date.getUTCFullYear()).toBe(NEUTRAL_ZIP_DATE.getUTCFullYear());
-      expect(entry.date.getUTCMonth()).toBe(NEUTRAL_ZIP_DATE.getUTCMonth());
-      expect(entry.date.getUTCDate()).toBe(NEUTRAL_ZIP_DATE.getUTCDate());
+      expect(entry.date.getUTCFullYear()).toBe(expectedCurrent.getUTCFullYear());
+      expect(entry.date.getUTCMonth()).toBe(expectedCurrent.getUTCMonth());
+      expect(entry.date.getUTCDate()).toBe(expectedCurrent.getUTCDate());
     }
   });
 

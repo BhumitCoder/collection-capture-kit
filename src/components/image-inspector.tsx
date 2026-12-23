@@ -44,7 +44,12 @@ import {
   downloadImageJsonReport,
   downloadImagePdfReport,
 } from "@/lib/pdf-report";
-import { downloadArchive, fetchProductDetail, getProductAssets } from "@/lib/shopify-storefront";
+import {
+  createCurrentZipDate,
+  downloadArchive,
+  fetchProductDetail,
+  getProductAssets,
+} from "@/lib/shopify-storefront";
 
 type CleanVerification = {
   tagsBefore: number;
@@ -692,7 +697,7 @@ export function ImageInspector({
           }
           usedNames.add(outName);
           const buffer = await cleanCopy.arrayBuffer();
-          zip.file(outName, buffer, { date: new Date(Date.UTC(2000, 0, 1)) });
+          zip.file(outName, buffer, { date: createCurrentZipDate() });
           done += 1;
         } catch {
           failed += 1;
