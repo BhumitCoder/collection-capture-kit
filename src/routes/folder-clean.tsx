@@ -58,7 +58,9 @@ function FolderCleanPage() {
   const [items, setItems] = useState<TreeFileItem[]>([]);
   const [options, setOptions] = useState<FolderCleanOptions>(DEFAULT_FOLDER_OPTIONS);
   const [searchQuery, setSearchQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState<"all" | "images" | "pending" | "cleaned">("all");
+  const [statusFilter, setStatusFilter] = useState<
+    "all" | "images" | "videos" | "pending" | "cleaned"
+  >("all");
   const [cleaning, setCleaning] = useState(false);
   const [progress, setProgress] = useState<FolderCleanProgress | null>(null);
   const [error, setError] = useState("");
@@ -88,9 +90,11 @@ function FolderCleanPage() {
   }, [items]);
 
   const imageCount = useMemo(() => items.filter((item) => item.isImage).length, [items]);
+  const videoCount = useMemo(() => items.filter((item) => item.isVideo).length, [items]);
+  const mediaCount = imageCount + videoCount;
   const eligibleTotal = useMemo(
-    () => (options.includeNonImages ? items.length : imageCount),
-    [imageCount, items.length, options.includeNonImages],
+    () => (options.includeNonImages ? items.length : mediaCount),
+    [items.length, mediaCount, options.includeNonImages],
   );
   const cleanedCount = useMemo(
     () => items.filter((item) => item.status === "cleaned" || item.status === "copied").length,
@@ -105,6 +109,7 @@ function FolderCleanPage() {
     const q = searchQuery.trim().toLowerCase();
     return items.filter((item) => {
       if (statusFilter === "images" && !item.isImage) return false;
+      if (statusFilter === "videos" && !item.isVideo) return false;
       if (statusFilter === "pending" && item.status !== "pending") return false;
       if (statusFilter === "cleaned" && item.status !== "cleaned" && item.status !== "copied") {
         return false;
@@ -120,7 +125,14 @@ function FolderCleanPage() {
   }, [items, searchQuery, statusFilter]);
 
   const samplePreviewPath = useMemo(() => {
+    const firstVideo = items.find((item) => item.isVideo);
     const firstImage = items.find((item) => item.isImage);
+    if (firstVideo && !firstImage) {
+      return buildCleanTreeTargetPath(firstVideo.relativePath, {
+        startingPrefix: options.startingPrefix,
+        outputFormat: "original",
+      });
+    }
     const sampleSource = firstImage?.relativePath || "Rings/Solitaire/emerald-ring-01.jpg";
     return buildCleanTreeTargetPath(sampleSource, options);
   }, [items, options]);
@@ -293,8 +305,8 @@ function FolderCleanPage() {
               className="sr-only"
               type="file"
               multiple
-              accept="image/*,.zip"
-              aria-label="Choose ZIP or image files"
+              accept="image/*,video/*,.mp4,.mov,.m4v,.webm,.mkv,.avi,.3gp,.zip"
+              aria-label="Choose ZIP, image, or video files"
               onChange={(event) => {
                 const picked = event.currentTarget.files;
                 void loadSelectedFiles(() => collectFilesFromInput(picked));
@@ -309,7 +321,7 @@ function FolderCleanPage() {
               onClick={() => filesInputRef.current?.click()}
               disabled={cleaning}
             >
-              <Upload /> Add ZIP / files
+              <Upload /> Add ZIP / media
             </Button>
             <Button
               variant="outline"
@@ -343,17 +355,19 @@ function FolderCleanPage() {
           <div className="kpi-card">
             <div className="kpi-label">
               <span className="kpi-dot kpi-dot-blue" />
-              <span>Images to Scrub</span>
+              <span>Images &amp; Videos to Scrub</span>
             </div>
-            <div className="kpi-value kpi-value-blue">{imageCount}</div>
+            <div className="kpi-value kpi-value-blue">{mediaCount}</div>
             <div className="kpi-bar kpi-bar-blue">
               <span
                 style={{
-                  width: `${items.length > 0 ? Math.round((imageCount / items.length) * 100) : 0}%`,
+                  width: `${items.length > 0 ? Math.round((mediaCount / items.length) * 100) : 0}%`,
                 }}
               />
             </div>
-            <div className="kpi-foot">A–Z metadata &amp; history wipe</div>
+            <div className="kpi-foot">
+              {imageCount} image(s) · {videoCount} video(s) A–Z wipe
+            </div>
           </div>
 
           <div className="kpi-card">
@@ -616,7 +630,7 @@ function FolderCleanPage() {
                   />
                 </div>
                 <div className="clean-chips">
-                  {(["all", "images", "pending", "cleaned"] as const).map((tab) => (
+                  {(["all", "images", "videos", "pending", "cleaned"] as const).map((tab) => (
                     <button
                       key={tab}
                       type="button"
@@ -646,14 +660,19 @@ function FolderCleanPage() {
                   {filteredItems.slice(0, 250).map((item) => {
                     const targetPreview = item.outputPath
                       ? item.outputPath
-                      : item.isImage
-                        ? buildCleanTreeTargetPath(item.relativePath, options)
-                        : item.relativePath;
+                      : item.isVideo
+                        ? buildCleanTreeTargetPath(item.relativePath, {
+                            startingPrefix: options.startingPrefix,
+                            outputFormat: "original",
+                          })
+                        : item.isImage
+                          ? buildCleanTreeTargetPath(item.relativePath, options)
+                          : item.relativePath;
                     return (
                       <tr key={item.id}>
                         <td className="mono-cell">{item.relativePath}</td>
                         <td className="mono-cell muted-cell">{targetPreview}</td>
-                        <td>{item.isImage ? "Image" : "Asset"}</td>
+                        <td>{item.isVideo ? "Video" : item.isImage ? "Image" : "Asset"}</td>
                         <td>
                           {formatBytes(item.size)}
                           {item.cleanedSize !== undefined ? (

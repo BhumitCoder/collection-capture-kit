@@ -91,4 +91,60 @@ describe("Tree-structure folder cleaner", () => {
     expect(cleanedEntry.date.getUTCMonth()).toBe(now.getMonth());
     expect(cleanedEntry.date.getUTCDate()).toBe(now.getDate());
   });
+
+  it("imports and scrubs videos across folder trees even when outputFormat=webp and includeNonImages=false", async () => {
+    const appName = new TextEncoder().encode("Chrome");
+    const webm = new Uint8Array([
+      0x1a,
+      0x45,
+      0xdf,
+      0xa3,
+      0x01,
+      0x00,
+      0x00,
+      0x00,
+      0x42,
+      0x82,
+      0x84,
+      0x77,
+      0x65,
+      0x62,
+      0x6d,
+      0x4d,
+      0x80,
+      0x80 | appName.byteLength,
+      ...appName,
+    ]);
+    const items = buildTreeItemsFromRawFiles([
+      {
+        blob: new Blob([webm], { type: "video/webm" }),
+        relativePath: "ER-1/ER-OV-1.webm",
+      },
+      {
+        blob: new Blob(["notes"], { type: "text/plain" }),
+        relativePath: "ER-1/DETAIL.txt",
+      },
+    ]);
+
+    const result = await cleanFolderTreeToZip(
+      items,
+      {
+        stripMetadata: true,
+        startingPrefix: "times",
+        outputFormat: "webp",
+        maxDimension: 0,
+        frameMode: "original",
+        includeNonImages: false,
+        neutralizeTimestamps: true,
+      },
+      () => {},
+    );
+
+    expect(result.cleanedImages).toBe(1);
+    const archive = await JSZip.loadAsync(await readBlobAsArrayBuffer(result.blob));
+    expect(archive.file("ER-1/times-ER-OV-1.webm")).toBeTruthy();
+    expect(archive.file("ER-1/DETAIL.txt")).toBeNull();
+    const cleanedVideoBytes = await archive.file("ER-1/times-ER-OV-1.webm")!.async("uint8array");
+    expect(new TextDecoder("latin1").decode(cleanedVideoBytes)).not.toContain("Chrome");
+  });
 });

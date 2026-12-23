@@ -49,6 +49,57 @@ import {
   stripSourceBrandText,
 } from "@/lib/seo-kit";
 import { fetchProductDetail, getProductAssets } from "@/lib/shopify-storefront";
+import {
+  detectVideoFormat,
+  stripVideoContainerMetadata,
+  videoMimeTypeFromFormat,
+} from "@/lib/video-forensics";
+
+async function captureVideoPosterJpegBytes(
+  videoBytes: Uint8Array,
+  mimeType: string,
+): Promise<Uint8Array | null> {
+  if (typeof document === "undefined" || typeof HTMLVideoElement === "undefined") return null;
+  const copy = new Uint8Array(videoBytes.byteLength);
+  copy.set(videoBytes);
+  const url = URL.createObjectURL(new Blob([copy.buffer], { type: mimeType || "video/mp4" }));
+  const video = document.createElement("video");
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = "auto";
+  video.src = url;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(() => reject(new Error("Video poster timeout")), 3500);
+      video.onloadeddata = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+      video.onerror = () => {
+        window.clearTimeout(timer);
+        reject(new Error("Video load failed"));
+      };
+    });
+    const w = video.videoWidth || 0;
+    const h = video.videoHeight || 0;
+    if (w <= 0 || h <= 0) return null;
+    const c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(video, 0, 0, w, h);
+    const blob = await new Promise<Blob | null>((res) => c.toBlob(res, "image/jpeg", 0.9));
+    c.width = 0;
+    if (!blob) return null;
+    return new Uint8Array(await blob.arrayBuffer());
+  } catch {
+    return null;
+  } finally {
+    URL.revokeObjectURL(url);
+    video.removeAttribute("src");
+  }
+}
 
 export type RankStudioSearchParams = {
   url?: string | undefined;
@@ -152,7 +203,25 @@ function RankStudioPage() {
     return slugifySeo(cleanBrand, 24);
   }, [cleanBrand, startingPrefix]);
 
-  const targetFilename = `${effectivePrefix ? `${effectivePrefix}-` : ""}${seoHandle}-01.webp`;
+  const detectedVideoFmt = useMemo(
+    () => (sourceImageBytes ? detectVideoFormat(sourceImageBytes, sourceMime) : ""),
+    [sourceImageBytes, sourceMime],
+  );
+  const isSourceVideo = Boolean(detectedVideoFmt || sourceMime.toLowerCase().startsWith("video/"));
+  const targetExt = isSourceVideo
+    ? detectedVideoFmt === "MOV"
+      ? "mov"
+      : detectedVideoFmt === "WebM"
+        ? "webm"
+        : detectedVideoFmt === "MKV"
+          ? "mkv"
+          : detectedVideoFmt === "AVI"
+            ? "avi"
+            : detectedVideoFmt === "M4V"
+              ? "m4v"
+              : "mp4"
+    : "webp";
+  const targetFilename = `${effectivePrefix ? `${effectivePrefix}-` : ""}${seoHandle}-01.${targetExt}`;
 
   const seoRecord = useMemo(() => {
     const parsedPrice = Number.parseFloat(priceUsd);
@@ -187,8 +256,18 @@ function RankStudioPage() {
   );
 
   const activeBytesSize = optimizedWebp?.bytes.byteLength ?? sourceImageBytes?.byteLength ?? 0;
-  const activeFormat = optimizedWebp ? "WebP" : sourceMime.split("/")[1]?.toUpperCase() || "JPEG";
-  const activeMetadataCount = optimizedWebp ? (injectOwnership ? 2 : 0) : sourceTagCount;
+  const activeFormat = optimizedWebp
+    ? isSourceVideo
+      ? detectedVideoFmt || "MP4"
+      : "WebP"
+    : sourceMime.split("/")[1]?.toUpperCase() || "JPEG";
+  const activeMetadataCount = optimizedWebp
+    ? isSourceVideo
+      ? 0
+      : injectOwnership
+        ? 2
+        : 0
+    : sourceTagCount;
 
   const rankAudit = useMemo(
     () =>
@@ -263,29 +342,54 @@ function RankStudioPage() {
   ) => {
     setRendering(true);
     try {
-      const sanitized = await sanitizeImageBytes(bytes, mime, {
-        outputFormat: "webp",
-        maxDimension,
-        frameMode: "original",
-      });
-      const finalBytes = injectOwnership
-        ? injectCleanBrandOwnership(sanitized.bytes, sanitized.mimeType, {
-            title: titleVal,
-            description: `${titleVal} — ${cleanBrand}`,
-            brandName: cleanBrand,
-            copyright: `© ${new Date().getFullYear()} ${cleanBrand}`,
-            url: `https://${cleanDomain}/products/${slugifySeo(titleVal, 52)}`,
-          })
-        : sanitized.bytes;
-      const webpCopy = new Uint8Array(finalBytes.byteLength);
-      webpCopy.set(finalBytes);
-      const webpUrl = URL.createObjectURL(
-        new Blob([webpCopy.buffer], { type: sanitized.mimeType }),
-      );
-      setOptimizedWebp((prev) => {
-        if (prev?.url) URL.revokeObjectURL(prev.url);
-        return { bytes: finalBytes, mimeType: sanitized.mimeType, url: webpUrl };
-      });
+      const vidFmt = detectVideoFormat(bytes, mime);
+      const isVideoInput = Boolean(vidFmt || mime.toLowerCase().startsWith("video/"));
+      let posterSourceBytes = bytes;
+      let posterMime = mime;
+
+      if (isVideoInput) {
+        const cleanVideoBytes = stripVideoContainerMetadata(bytes, mime);
+        const outVideoMime = vidFmt ? videoMimeTypeFromFormat(vidFmt, mime) : mime || "video/mp4";
+        const videoCopy = new Uint8Array(cleanVideoBytes.byteLength);
+        videoCopy.set(cleanVideoBytes);
+        const videoUrl = URL.createObjectURL(new Blob([videoCopy.buffer], { type: outVideoMime }));
+        setOptimizedWebp((prev) => {
+          if (prev?.url) URL.revokeObjectURL(prev.url);
+          return { bytes: cleanVideoBytes, mimeType: outVideoMime, url: videoUrl };
+        });
+
+        const posterBytes = await captureVideoPosterJpegBytes(cleanVideoBytes, outVideoMime);
+        if (!posterBytes) {
+          setCreatives({});
+          return;
+        }
+        posterSourceBytes = posterBytes;
+        posterMime = "image/jpeg";
+      } else {
+        const sanitized = await sanitizeImageBytes(bytes, mime, {
+          outputFormat: "webp",
+          maxDimension,
+          frameMode: "original",
+        });
+        const finalBytes = injectOwnership
+          ? injectCleanBrandOwnership(sanitized.bytes, sanitized.mimeType, {
+              title: titleVal,
+              description: `${titleVal} — ${cleanBrand}`,
+              brandName: cleanBrand,
+              copyright: `© ${new Date().getFullYear()} ${cleanBrand}`,
+              url: `https://${cleanDomain}/products/${slugifySeo(titleVal, 52)}`,
+            })
+          : sanitized.bytes;
+        const webpCopy = new Uint8Array(finalBytes.byteLength);
+        webpCopy.set(finalBytes);
+        const webpUrl = URL.createObjectURL(
+          new Blob([webpCopy.buffer], { type: sanitized.mimeType }),
+        );
+        setOptimizedWebp((prev) => {
+          if (prev?.url) URL.revokeObjectURL(prev.url);
+          return { bytes: finalBytes, mimeType: sanitized.mimeType, url: webpUrl };
+        });
+      }
 
       const attrs = detectJewelryAttributes(titleVal, typeVal, descVal);
       const subline = formatCreativeSubline(attrs);
@@ -299,7 +403,7 @@ function RankStudioPage() {
       ];
       const nextCreatives: CreativeOutputMap = {};
       for (const variant of variants) {
-        const rendered = await renderLuxuryAdCreative(bytes, mime, {
+        const rendered = await renderLuxuryAdCreative(posterSourceBytes, posterMime, {
           variant,
           brandName: cleanBrand,
           brandDomain: cleanDomain,
@@ -473,8 +577,8 @@ function RankStudioPage() {
               ref={fileInputRef}
               className="sr-only"
               type="file"
-              accept="image/*"
-              aria-label="Upload product image for rank optimization"
+              accept="image/*,video/*,.mp4,.mov,.m4v,.webm,.mkv,.avi,.3gp"
+              aria-label="Upload product photo or video for rank optimization"
               onChange={(event) => {
                 const file = event.currentTarget.files?.[0];
                 if (file) {
@@ -499,7 +603,7 @@ function RankStudioPage() {
               }}
             />
             <Button onClick={() => fileInputRef.current?.click()} disabled={loadingAsset}>
-              <Upload /> Upload photo
+              <Upload /> Upload photo / video
             </Button>
             {sourceImageBytes && (
               <Button
@@ -611,8 +715,8 @@ function RankStudioPage() {
                 type="url"
                 value={sourceUrlInput}
                 onChange={(e) => setSourceUrlInput(e.target.value)}
-                placeholder="Fetch image URL for Rank & Viral kit (https://cdn.shopify.com/...)"
-                aria-label="Image URL for rank optimization"
+                placeholder="Fetch image or video URL for clean & Rank kit (https://cdn.shopify.com/...)"
+                aria-label="Image or video URL for rank optimization"
               />
             </div>
             <Button type="submit" disabled={loadingAsset || !sourceUrlInput.trim()}>
@@ -764,8 +868,25 @@ function RankStudioPage() {
               <div className="rank-empty-box">
                 <ImageIcon aria-hidden="true" />
                 <p>
-                  Upload a photo or paste a URL above to render your clean WebP + all 6 discovery
-                  cards (Shopping, Discover, OpenGraph, Feed, Pinterest, Reels).
+                  Upload a photo or video (MP4/MOV/WebM/MKV/AVI) or paste a URL above to export a
+                  metadata-clean file + all 6 discovery cards (Shopping, Discover, OpenGraph, Feed,
+                  Pinterest, Reels).
+                </p>
+              </div>
+            ) : isSourceVideo && Object.keys(creatives).length === 0 ? (
+              <div className="rank-empty-box">
+                {sourcePreviewUrl && (
+                  <video
+                    src={sourcePreviewUrl}
+                    controls
+                    muted
+                    playsInline
+                    style={{ maxHeight: 220, borderRadius: 8, marginBottom: 8 }}
+                  />
+                )}
+                <p>
+                  Clean lossless video prepared ({targetFilename}) with QuickTime udta, meta, XMP
+                  &amp; C2PA atoms scrubbed.
                 </p>
               </div>
             ) : (

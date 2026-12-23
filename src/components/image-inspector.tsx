@@ -93,7 +93,7 @@ export type ImageInspectorProps = {
 };
 
 const IMAGE_EXTENSION_PATTERN = /\.(jpe?g|png|webp|gif|avif|bmp|tiff?|svg|heic|heif)$/i;
-const VIDEO_EXTENSION_PATTERN = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
+const VIDEO_EXTENSION_PATTERN = /\.(mp4|mov|m4v|webm|mkv|avi|3gp)$/i;
 const INSPECTION_HISTORY_STORAGE_KEY = "studio-vault-inspection-history";
 const MAX_SAVED_HISTORY = 20;
 
@@ -829,7 +829,7 @@ export function ImageInspector({
             ref={inputRef}
             className="sr-only"
             type="file"
-            accept="image/*,video/*"
+            accept="image/*,video/*,.mp4,.mov,.m4v,.webm,.mkv,.avi,.3gp"
             multiple
             aria-label="Choose images or videos to inspect"
             onChange={(event) => {
@@ -838,7 +838,7 @@ export function ImageInspector({
             }}
           />
           <Button onClick={() => inputRef.current?.click()}>
-            {analyzing ? <LoaderCircle className="animate-spin" /> : <Upload />} Add images
+            {analyzing ? <LoaderCircle className="animate-spin" /> : <Upload />} Add photos / videos
           </Button>
           {completedEntries.length > 1 && (
             <>
@@ -1198,14 +1198,18 @@ export function ImageInspector({
           <span className="inspector-upload-mark">
             <FileImage aria-hidden="true" />
           </span>
-          <h2>{isDragging ? "Drop images to inspect" : "Choose images or fetch a URL"}</h2>
+          <h2>
+            {isDragging
+              ? "Drop images or videos to inspect"
+              : "Choose images, videos, or fetch a URL"}
+          </h2>
           <p>
-            Drag &amp; drop photos here, browse files, or paste an image URL above to inspect full
-            A–Z metadata, editing history, fingerprints, colors, container segments, and download a
-            PDF report.
+            Drag &amp; drop photos or videos (MP4, MOV, WebM, MKV, AVI) here, browse files, or paste
+            a media URL above to inspect full A–Z metadata, editing history, fingerprints, colors,
+            container segments, and download clean files or PDF reports.
           </p>
           <Button variant="outline" onClick={() => inputRef.current?.click()}>
-            <Upload /> Choose image files
+            <Upload /> Choose image or video files
           </Button>
           {uploadError && (
             <p className="inspector-error" role="alert">

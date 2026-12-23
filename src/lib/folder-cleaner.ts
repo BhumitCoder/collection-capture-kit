@@ -58,8 +58,8 @@ export type FolderCleanResult = {
   rootFolderName: string;
 };
 
-const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|gif|avif|bmp|tiff?|svg)$/i;
-const VIDEO_EXT_REGEX = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
+const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|gif|avif|heic|heif|bmp|tiff?|svg)$/i;
+const VIDEO_EXT_REGEX = /\.(mp4|mov|m4v|webm|mkv|avi|3gp)$/i;
 
 export function isImageFilename(filename: string, mimeType = ""): boolean {
   if (mimeType.toLowerCase().startsWith("image/")) return true;
@@ -445,9 +445,14 @@ export async function cleanFolderTreeToZip(
           },
         );
       } else {
-        const outputPath = item.isImage
-          ? buildCleanTreeTargetPath(item.relativePath, options, item.blob.type)
-          : item.relativePath;
+        const outputPath = item.isVideo
+          ? buildCleanTreeTargetPath(item.relativePath, {
+              startingPrefix: options.startingPrefix,
+              outputFormat: "original",
+            })
+          : item.isImage
+            ? buildCleanTreeTargetPath(item.relativePath, options, item.blob.type)
+            : item.relativePath;
         zip.file(
           outputPath,
           bytes,
