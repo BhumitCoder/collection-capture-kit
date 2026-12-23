@@ -15,6 +15,7 @@ import { Route as InspectRouteImport } from './routes/inspect'
 import { Route as RankStudioRouteImport } from './routes/rank-studio'
 import { Route as ApiMediaRouteImport } from './routes/api/media'
 import { Route as ApiShopifyRouteImport } from './routes/api/shopify'
+import { Route as ApiWeblinkRouteImport } from './routes/api/weblink'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -46,6 +47,11 @@ const ApiShopifyRoute = ApiShopifyRouteImport.update({
   path: '/api/shopify',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiWeblinkRoute = ApiWeblinkRouteImport.update({
+  id: '/api/weblink',
+  path: '/api/weblink',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -54,6 +60,7 @@ export interface FileRoutesByFullPath {
   '/rank-studio': typeof RankStudioRoute
   '/api/media': typeof ApiMediaRoute
   '/api/shopify': typeof ApiShopifyRoute
+  '/api/weblink': typeof ApiWeblinkRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -62,6 +69,7 @@ export interface FileRoutesByTo {
   '/rank-studio': typeof RankStudioRoute
   '/api/media': typeof ApiMediaRoute
   '/api/shopify': typeof ApiShopifyRoute
+  '/api/weblink': typeof ApiWeblinkRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -71,6 +79,7 @@ export interface FileRoutesById {
   '/rank-studio': typeof RankStudioRoute
   '/api/media': typeof ApiMediaRoute
   '/api/shopify': typeof ApiShopifyRoute
+  '/api/weblink': typeof ApiWeblinkRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -81,6 +90,7 @@ export interface FileRouteTypes {
     | '/rank-studio'
     | '/api/media'
     | '/api/shopify'
+    | '/api/weblink'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -89,6 +99,7 @@ export interface FileRouteTypes {
     | '/rank-studio'
     | '/api/media'
     | '/api/shopify'
+    | '/api/weblink'
   id:
     | '__root__'
     | '/'
@@ -97,6 +108,7 @@ export interface FileRouteTypes {
     | '/rank-studio'
     | '/api/media'
     | '/api/shopify'
+    | '/api/weblink'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -106,6 +118,7 @@ export interface RootRouteChildren {
   RankStudioRoute: typeof RankStudioRoute
   ApiMediaRoute: typeof ApiMediaRoute
   ApiShopifyRoute: typeof ApiShopifyRoute
+  ApiWeblinkRoute: typeof ApiWeblinkRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -152,6 +165,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiShopifyRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/weblink': {
+      id: '/api/weblink'
+      path: '/api/weblink'
+      fullPath: '/api/weblink'
+      preLoaderRoute: typeof ApiWeblinkRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -162,6 +182,7 @@ const rootRouteChildren: RootRouteChildren = {
   RankStudioRoute: RankStudioRoute,
   ApiMediaRoute: ApiMediaRoute,
   ApiShopifyRoute: ApiShopifyRoute,
+  ApiWeblinkRoute: ApiWeblinkRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

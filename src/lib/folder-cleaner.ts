@@ -4,7 +4,7 @@ import {
   type ImageOutputFormat,
   type ImageTransformOptions,
 } from "@/lib/image-forensics";
-import { createCurrentZipDate } from "@/lib/shopify-storefront";
+import { createCurrentZipDate, sanitizeDownloadFolderName } from "@/lib/shopify-storefront";
 import { stripVideoContainerMetadata } from "@/lib/video-forensics";
 
 export type TreeFileStatus = "pending" | "cleaned" | "copied" | "skipped";
@@ -32,6 +32,7 @@ export type FolderCleanOptions = {
   frameMode: ImageFrameMode;
   includeNonImages: boolean;
   neutralizeTimestamps: boolean;
+  customRootFolder?: string | undefined;
 };
 
 export type FolderCleanProgress = {
@@ -313,6 +314,19 @@ async function readBlobBytes(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
   });
 }
 
+function applyCustomRootFolder(
+  targetPath: string,
+  customRootFolder: string | undefined,
+  sharedOriginalRoot: string | null,
+): string {
+  if (!customRootFolder?.trim()) return targetPath;
+  const safeRoot = sanitizeDownloadFolderName(customRootFolder, "folder-tree");
+  if (sharedOriginalRoot && targetPath.startsWith(`${sharedOriginalRoot}/`)) {
+    return `${safeRoot}/${targetPath.slice(sharedOriginalRoot.length + 1)}`;
+  }
+  return `${safeRoot}/${targetPath}`;
+}
+
 export async function cleanFolderTreeToZip(
   items: TreeFileItem[],
   options: FolderCleanOptions,
@@ -338,6 +352,18 @@ export async function cleanFolderTreeToZip(
   const { default: JSZip } = await import("jszip");
   const zip = new JSZip();
   const exportDate = createCurrentZipDate();
+
+  const firstSegments = new Set(
+    activeItems
+      .map((entry) => (entry.relativePath.includes("/") ? entry.relativePath.split("/")[0] : ""))
+      .filter(Boolean),
+  );
+  const allHaveDirs = activeItems.every((entry) => entry.relativePath.includes("/"));
+  const sharedOriginalRoot =
+    allHaveDirs && firstSegments.size === 1 ? (Array.from(firstSegments)[0] ?? null) : null;
+  const customRootFolder = options.customRootFolder?.trim()
+    ? sanitizeDownloadFolderName(options.customRootFolder, "folder-tree")
+    : undefined;
 
   const total = activeItems.length;
   let done = 0;
@@ -374,10 +400,14 @@ export async function cleanFolderTreeToZip(
 
       if (item.isVideo && options.stripMetadata) {
         const cleanVideoBytes = stripVideoContainerMetadata(bytes, item.blob.type);
-        const outputPath = buildCleanTreeTargetPath(item.relativePath, {
-          startingPrefix: options.startingPrefix,
-          outputFormat: "original",
-        });
+        const outputPath = applyCustomRootFolder(
+          buildCleanTreeTargetPath(item.relativePath, {
+            startingPrefix: options.startingPrefix,
+            outputFormat: "original",
+          }),
+          customRootFolder,
+          sharedOriginalRoot,
+        );
         zip.file(
           outputPath,
           cleanVideoBytes,
@@ -414,7 +444,11 @@ export async function cleanFolderTreeToZip(
           err.name = "AbortError";
           throw err;
         }
-        const outputPath = buildCleanTreeTargetPath(item.relativePath, options, sanitized.mimeType);
+        const outputPath = applyCustomRootFolder(
+          buildCleanTreeTargetPath(item.relativePath, options, sanitized.mimeType),
+          customRootFolder,
+          sharedOriginalRoot,
+        );
         zip.file(
           outputPath,
           sanitized.bytes,
@@ -445,7 +479,7 @@ export async function cleanFolderTreeToZip(
           },
         );
       } else {
-        const outputPath = item.isVideo
+        const rawOutputPath = item.isVideo
           ? buildCleanTreeTargetPath(item.relativePath, {
               startingPrefix: options.startingPrefix,
               outputFormat: "original",
@@ -453,6 +487,11 @@ export async function cleanFolderTreeToZip(
           : item.isImage
             ? buildCleanTreeTargetPath(item.relativePath, options, item.blob.type)
             : item.relativePath;
+        const outputPath = applyCustomRootFolder(
+          rawOutputPath,
+          customRootFolder,
+          sharedOriginalRoot,
+        );
         zip.file(
           outputPath,
           bytes,
@@ -557,6 +596,6 @@ export async function cleanFolderTreeToZip(
     bytesBefore,
     bytesAfter,
     foldersCount: Math.max(1, folders.size),
-    rootFolderName: sanitizePrefixSlug(firstRoot) || "folder-tree",
+    rootFolderName: customRootFolder || sanitizePrefixSlug(firstRoot) || "folder-tree",
   };
 }

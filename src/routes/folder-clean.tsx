@@ -15,9 +15,15 @@ import {
 } from "lucide-react";
 
 import { AppShell } from "@/components/app-shell";
+import { FolderNameModal, type FolderNameConfirmPayload } from "@/components/folder-name-modal";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { recordExportJob } from "@/lib/export-jobs";
+import {
+  pickLocalParentDirectory,
+  saveZipArchiveToDirectory,
+  type LocalDirectoryHandle,
+} from "@/lib/folder-download";
 import {
   buildCleanTreeTargetPath,
   cleanFolderTreeToZip,
@@ -28,7 +34,7 @@ import {
   type TreeFileItem,
 } from "@/lib/folder-cleaner";
 import { formatBytes, type ImageFrameMode, type ImageOutputFormat } from "@/lib/image-forensics";
-import { downloadArchive } from "@/lib/shopify-storefront";
+import { downloadArchive, sanitizeDownloadFolderName } from "@/lib/shopify-storefront";
 
 export const Route = createFileRoute("/folder-clean")({
   head: () => ({
@@ -66,6 +72,7 @@ function FolderCleanPage() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [isDragging, setIsDragging] = useState(false);
+  const [folderModalOpen, setFolderModalOpen] = useState(false);
 
   const folderInputRef = useRef<HTMLInputElement>(null);
   const filesInputRef = useRef<HTMLInputElement>(null);
@@ -162,8 +169,38 @@ function FolderCleanPage() {
     }
   };
 
-  const runCleanAndDownload = async () => {
+  const defaultFolderName = useMemo(() => {
+    const firstRoot = items[0]?.relativePath.includes("/")
+      ? (items[0].relativePath.split("/")[0] ?? "")
+      : "";
+    if (options.startingPrefix.trim()) {
+      return sanitizeDownloadFolderName(options.startingPrefix, "folder-clean");
+    }
+    return sanitizeDownloadFolderName(firstRoot || "folder-clean", "folder-clean");
+  }, [items, options.startingPrefix]);
+
+  const requestCleanDownload = () => {
     if (eligibleTotal === 0 || cleaning) return;
+    setFolderModalOpen(true);
+  };
+
+  const runCleanAndDownload = async ({
+    folderName,
+    saveDirectToFolder,
+  }: FolderNameConfirmPayload) => {
+    if (eligibleTotal === 0 || cleaning) return;
+    let pickedDir: LocalDirectoryHandle | null = null;
+    if (saveDirectToFolder) {
+      try {
+        pickedDir = await pickLocalParentDirectory();
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : "Could not open PC folder picker.");
+        return;
+      }
+      if (!pickedDir) return;
+    }
+
+    setFolderModalOpen(false);
     const controller = new AbortController();
     abortRef.current = controller;
     setCleaning(true);
@@ -193,9 +230,13 @@ function FolderCleanPage() {
     setProgress(startProgress);
 
     try {
+      const effectiveOptions: FolderCleanOptions = {
+        ...options,
+        customRootFolder: folderName,
+      };
       const result = await cleanFolderTreeToZip(
         items,
-        options,
+        effectiveOptions,
         (nextProgress, itemUpdate) => {
           setProgress(nextProgress);
           if (itemUpdate) {
@@ -207,23 +248,28 @@ function FolderCleanPage() {
         controller.signal,
       );
 
-      const zipFilename = options.startingPrefix.trim()
-        ? `${options.startingPrefix
-            .trim()
-            .toLowerCase()
-            .replace(/[^a-z0-9_-]+/g, "-")}-tree-clean.zip`
-        : `${result.rootFolderName}-clean.zip`;
+      const zipFilename = `${result.rootFolderName}.zip`;
+      let savedLocationNote = zipFilename;
+      if (pickedDir) {
+        const saved = await saveZipArchiveToDirectory(
+          pickedDir,
+          result.rootFolderName,
+          result.blob,
+        );
+        savedLocationNote = `${pickedDir.name}/${saved.targetFolderName}/ (${saved.filesWritten} files)`;
+      } else {
+        downloadArchive(result.blob, zipFilename);
+      }
 
-      downloadArchive(result.blob, zipFilename);
       const savedBytes = Math.max(0, result.bytesBefore - result.bytesAfter);
       setNotice(
-        `Cleaned ${result.cleanedImages} image(s) across ${result.foldersCount} folder(s)${
-          result.copiedOther > 0 ? ` · ${result.copiedOther} non-image file(s) preserved` : ""
+        `Cleaned ${result.cleanedImages} media file(s) across ${result.foldersCount} folder(s) into ${savedLocationNote}${
+          result.copiedOther > 0 ? ` · ${result.copiedOther} non-media file(s) preserved` : ""
         }${savedBytes > 0 ? ` · Saved ${formatBytes(savedBytes)}` : ""}.`,
       );
       recordExportJob({
         action: "Folder Tree Clean ZIP",
-        target: `${result.foldersCount} folders (${zipFilename})`,
+        target: `${result.foldersCount} folders (${savedLocationNote})`,
         status: result.skippedFiles > 0 ? "partial" : "succeeded",
         done: result.cleanedImages + result.copiedOther,
         failed: result.skippedFiles,
@@ -422,11 +468,7 @@ function FolderCleanPage() {
                   <X /> Cancel ({progress?.percent ?? 0}%)
                 </Button>
               ) : (
-                <Button
-                  type="button"
-                  onClick={() => void runCleanAndDownload()}
-                  disabled={eligibleTotal === 0}
-                >
+                <Button type="button" onClick={requestCleanDownload} disabled={eligibleTotal === 0}>
                   <ArrowDownToLine /> Clean &amp; Download Tree ZIP ({eligibleTotal} files)
                 </Button>
               )}
@@ -700,6 +742,14 @@ function FolderCleanPage() {
           </section>
         )}
       </div>
+      <FolderNameModal
+        open={folderModalOpen}
+        defaultFolderName={defaultFolderName}
+        description={`Clean ${eligibleTotal} file(s) locally and download everything inside this folder.`}
+        confirmLabel="Clean & Download"
+        onConfirm={(payload) => void runCleanAndDownload(payload)}
+        onCancel={() => setFolderModalOpen(false)}
+      />
     </AppShell>
   );
 }

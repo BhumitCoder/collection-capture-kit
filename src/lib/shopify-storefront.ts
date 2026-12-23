@@ -179,6 +179,7 @@ export type ArchiveCleanOptions = {
   brandDomain?: string | undefined;
   imageNamePrefix?: string | undefined;
   injectBrandOwnership?: boolean | undefined;
+  customFolderName?: string | undefined;
 };
 
 export const FULL_CLEAN_OPTIONS: ArchiveCleanOptions = {
@@ -247,10 +248,30 @@ export function resolveFilenameMode(options?: Partial<ArchiveCleanOptions>): Arc
   return options?.cleanFilenames ? "neutral" : "original";
 }
 
+export function sanitizeDownloadFolderName(value: string, fallback = "studio-export"): string {
+  const withoutControls = Array.from(value.trim())
+    .map((ch) => (ch.charCodeAt(0) < 32 ? "-" : ch))
+    .join("");
+  const cleaned = withoutControls
+    .replace(/[\\/:*?"<>|]+/g, "-")
+    .replace(/\s+/g, " ")
+    .replace(/^[.\s-]+|[.\s-]+$/g, "")
+    .slice(0, 64)
+    .trim();
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    return fallback;
+  }
+  return cleaned;
+}
+
 export function getArchiveDownloadFilename(
   collectionHandle: string,
   options?: Partial<ArchiveCleanOptions>,
 ): string {
+  const customFolder = options?.customFolderName?.trim();
+  if (customFolder) {
+    return `${sanitizeDownloadFolderName(customFolder, "studio-export")}.zip`;
+  }
   const mode = resolveFilenameMode(options);
   if (mode === "seo") {
     const rawPrefix =
@@ -296,6 +317,23 @@ function normalizeStoreUrl(value: string): URL {
 
 export function getStoreOrigin(value: string): string {
   return normalizeStoreUrl(value).origin;
+}
+
+export function parseStoreLinkTarget(value: string): {
+  origin: string;
+  collectionHandle?: string;
+  productHandle?: string;
+} {
+  const trimmed = value.trim();
+  const parsed = new URL(trimmed.includes("://") ? trimmed : `https://${trimmed}`);
+  const origin = normalizeStoreUrl(trimmed).origin;
+  const colMatch = parsed.pathname.match(/\/collections\/([^/?#]+)/i);
+  const prodMatch = parsed.pathname.match(/\/products\/([^/?#]+)/i);
+  return {
+    origin,
+    ...(colMatch?.[1] ? { collectionHandle: decodeURIComponent(colMatch[1]) } : {}),
+    ...(prodMatch?.[1] ? { productHandle: decodeURIComponent(prodMatch[1]) } : {}),
+  };
 }
 
 export function normalizeMediaUrl(value: string, storeOrigin?: string): string {
@@ -357,7 +395,7 @@ export function safeAssetName(value: string): string {
   );
 }
 
-function extensionFor(url: string, contentType?: string): string {
+export function extensionFor(url: string, contentType?: string): string {
   const normalizedType = contentType?.toLowerCase() ?? "";
   if (normalizedType.includes("image/webp")) return "webp";
   if (normalizedType.includes("image/png")) return "png";
@@ -601,7 +639,7 @@ async function readMediaResponse(
   return bytes;
 }
 
-async function fetchMediaBytes(
+export async function fetchMediaBytes(
   url: string,
   signal?: AbortSignal,
   onBytesReceived?: (bytes: number) => void,
@@ -643,7 +681,7 @@ async function fetchMediaBytes(
   };
 }
 
-function replacePathExtension(filePath: string, extension: string): string {
+export function replacePathExtension(filePath: string, extension: string): string {
   if (/\.[^./]+$/.test(filePath)) {
     return filePath.replace(/\.[^./]+$/, `.${extension}`);
   }
@@ -731,6 +769,10 @@ function getCollectionArchiveFolder(
   collection: ShopifyCollection,
   options?: Partial<ArchiveCleanOptions>,
 ): string {
+  const customFolder = options?.customFolderName?.trim();
+  if (customFolder) {
+    return sanitizeDownloadFolderName(customFolder, "studio-export");
+  }
   const filenameMode = resolveFilenameMode(options);
   if (filenameMode === "seo") {
     return slugifySeo(normalizeBrandName(options?.brandName ?? ""), 28);
@@ -1514,9 +1556,17 @@ export async function createCollectionsArchive(
     const { default: CollectionZip } = await import("jszip");
     const collectionZip = await CollectionZip.loadAsync(blob);
     const archiveRoot = getCollectionArchiveFolder(selection.collection, cleanOptions);
-    const collectionFolder = cleanOptions?.removeSourceFootprint
+    const customRoot = cleanOptions?.customFolderName?.trim()
+      ? sanitizeDownloadFolderName(cleanOptions.customFolderName, "studio-export")
+      : null;
+    const collectionSubfolder = cleanOptions?.removeSourceFootprint
       ? `collection-${String(selectionIndex + 1).padStart(folderWidth, "0")}`
       : safeAssetName(selection.collection.handle);
+    const targetPrefix = customRoot
+      ? uniqueSelections.length === 1
+        ? customRoot
+        : `${customRoot}/${collectionSubfolder}`
+      : collectionSubfolder;
 
     for (const entry of Object.values(collectionZip.files)) {
       if (entry.dir) continue;
@@ -1528,7 +1578,7 @@ export async function createCollectionsArchive(
         ? { date: createCurrentZipDate() }
         : { date: entry.date };
       combinedZip.file(
-        `${collectionFolder}/${relativePath}`,
+        `${targetPrefix}/${relativePath}`,
         await entry.async("uint8array"),
         fileOptions,
       );

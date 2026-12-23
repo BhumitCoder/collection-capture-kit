@@ -14,7 +14,9 @@ import {
   getProductAssets,
   getStoreOrigin,
   NO_CLEAN_OPTIONS,
+  parseStoreLinkTarget,
   safeAssetName,
+  sanitizeDownloadFolderName,
   type ExportProgress,
   type ShopifyCollection,
   type CollectionProductSelection,
@@ -597,5 +599,61 @@ describe("shopify storefront helpers", () => {
     expect(files.some((f) => f.includes("times-jewels"))).toBe(false);
     expect(progressEvents.some((p) => (p.percent ?? 0) >= 85)).toBe(true);
     expect(progressEvents.some((p) => p.filesPending !== undefined)).toBe(true);
+  });
+
+  it("parses Shopify collection/product link paths and wraps exports inside customFolderName", async () => {
+    expect(parseStoreLinkTarget("https://example.com/collections/bridal-rings?page=2")).toEqual({
+      origin: "https://example.com",
+      collectionHandle: "bridal-rings",
+    });
+    expect(parseStoreLinkTarget("https://example.com/products/oval-ring")).toEqual({
+      origin: "https://example.com",
+      productHandle: "oval-ring",
+    });
+    expect(sanitizeDownloadFolderName("  3 PRO / 23-12* ")).toBe("3 PRO - 23-12");
+
+    const customOptions = { ...NO_CLEAN_OPTIONS, customFolderName: "My Custom Folder" };
+    expect(getArchiveDownloadFilename("bands", customOptions)).toBe("My Custom Folder.zip");
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.startsWith("/api/shopify?")) {
+        return new Response(
+          JSON.stringify({
+            id: 1,
+            title: "Gold Band",
+            handle: "gold-band",
+            images: ["https://cdn.example.com/band.jpg"],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { "Content-Type": "image/jpeg" },
+      });
+    });
+
+    const { blob } = await createCollectionsArchive(
+      "https://example.com",
+      [
+        {
+          collection: { id: 1, title: "Bands", handle: "bands", products_count: 1, image: null },
+          products: [{ id: 1, title: "Gold Band", handle: "gold-band", images: [] }],
+        },
+      ],
+      () => {},
+      undefined,
+      customOptions,
+    );
+    const zipBytes = await new Promise<ArrayBuffer>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as ArrayBuffer);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsArrayBuffer(blob);
+    });
+    const archive = await JSZip.loadAsync(zipBytes);
+    const files = Object.keys(archive.files).filter((name) => !archive.files[name]?.dir);
+    expect(files).toContain("My Custom Folder/products/gold-band/images/01-gold-band.jpg");
   });
 });

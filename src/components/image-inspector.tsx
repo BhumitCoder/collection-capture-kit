@@ -24,9 +24,15 @@ import {
   X,
 } from "lucide-react";
 
+import { FolderNameModal, type FolderNameConfirmPayload } from "@/components/folder-name-modal";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { recordExportJob } from "@/lib/export-jobs";
+import {
+  pickLocalParentDirectory,
+  saveZipArchiveToDirectory,
+  type LocalDirectoryHandle,
+} from "@/lib/folder-download";
 import {
   analyzeImage,
   computeDHashDistance,
@@ -49,7 +55,9 @@ import {
   downloadArchive,
   fetchProductDetail,
   getProductAssets,
+  sanitizeDownloadFolderName,
 } from "@/lib/shopify-storefront";
+import { stripVideoContainerMetadata } from "@/lib/video-forensics";
 
 type CleanVerification = {
   tagsBefore: number;
@@ -200,6 +208,7 @@ export function ImageInspector({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [compareOpen, setCompareOpen] = useState(false);
   const [compareIds, setCompareIds] = useState<[string, string]>(["", ""]);
+  const [folderModalOpen, setFolderModalOpen] = useState(false);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const imagesRef = useRef(images);
@@ -666,8 +675,24 @@ export function ImageInspector({
     }
   };
 
-  const downloadAllCleanZip = async () => {
+  const downloadAllCleanZip = async ({
+    folderName,
+    saveDirectToFolder,
+  }: FolderNameConfirmPayload) => {
     if (completedEntries.length === 0 || batchZipProgress) return;
+    let pickedDir: LocalDirectoryHandle | null = null;
+    if (saveDirectToFolder) {
+      try {
+        pickedDir = await pickLocalParentDirectory();
+      } catch (cause) {
+        setFetchStatus(cause instanceof Error ? cause.message : "Could not open PC folder picker.");
+        return;
+      }
+      if (!pickedDir) return;
+    }
+
+    setFolderModalOpen(false);
+    const safeFolder = sanitizeDownloadFolderName(folderName, "studio-vault-clean");
     const total = completedEntries.length;
     setBatchZipProgress({ done: 0, pending: total, total, percent: 0 });
     try {
@@ -679,14 +704,36 @@ export function ImageInspector({
 
       for (const entry of completedEntries) {
         try {
-          const cleanCopy = await createMetadataFreeCopy(entry.file, entry.file.type, {
-            outputFormat: cleanFormat,
-          });
-          let outName = metadataFreeFilename(
-            entry.filename,
-            cleanCopy.type || entry.file.type,
-            startingPrefix,
-          );
+          const isVideoEntry =
+            VIDEO_EXTENSION_PATTERN.test(entry.filename) ||
+            entry.file.type.toLowerCase().startsWith("video/");
+          let outBytes: ArrayBuffer;
+          let outName: string;
+
+          if (isVideoEntry) {
+            const rawBuf = await entry.file.arrayBuffer();
+            const scrubbed = stripVideoContainerMetadata(new Uint8Array(rawBuf), entry.file.type);
+            outBytes = scrubbed.buffer.slice(
+              scrubbed.byteOffset,
+              scrubbed.byteOffset + scrubbed.byteLength,
+            ) as ArrayBuffer;
+            outName = metadataFreeFilename(
+              entry.filename,
+              entry.file.type || "video/mp4",
+              startingPrefix,
+            );
+          } else {
+            const cleanCopy = await createMetadataFreeCopy(entry.file, entry.file.type, {
+              outputFormat: cleanFormat,
+            });
+            outName = metadataFreeFilename(
+              entry.filename,
+              cleanCopy.type || entry.file.type,
+              startingPrefix,
+            );
+            outBytes = await cleanCopy.arrayBuffer();
+          }
+
           if (usedNames.has(outName)) {
             const dotIdx = outName.lastIndexOf(".");
             const base = dotIdx > 0 ? outName.slice(0, dotIdx) : outName;
@@ -696,8 +743,7 @@ export function ImageInspector({
             outName = `${base}-${String(n).padStart(2, "0")}${ext}`;
           }
           usedNames.add(outName);
-          const buffer = await cleanCopy.arrayBuffer();
-          zip.file(outName, buffer, { date: createCurrentZipDate() });
+          zip.file(`${safeFolder}/${outName}`, outBytes, { date: createCurrentZipDate() });
           done += 1;
         } catch {
           failed += 1;
@@ -719,17 +765,18 @@ export function ImageInspector({
           });
         }
       });
-      const prefixSlug = startingPrefix
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]+/g, "-");
-      const zipName = prefixSlug
-        ? `${prefixSlug}-clean-images.zip`
-        : "studio-vault-clean-images.zip";
-      downloadArchive(zipBlob, zipName);
+      const zipName = `${safeFolder}.zip`;
+      let targetNote = zipName;
+      if (pickedDir) {
+        const saved = await saveZipArchiveToDirectory(pickedDir, safeFolder, zipBlob);
+        targetNote = `${pickedDir.name}/${saved.targetFolderName}/ (${saved.filesWritten} files)`;
+        setFetchStatus(`Saved ${saved.filesWritten} clean files into ${targetNote}`);
+      } else {
+        downloadArchive(zipBlob, zipName);
+      }
       recordExportJob({
-        action: "Batch Clean Images ZIP",
-        target: zipName,
+        action: "Batch Clean Media ZIP",
+        target: targetNote,
         status: failed > 0 ? "partial" : "succeeded",
         done,
         failed,
@@ -852,7 +899,7 @@ export function ImageInspector({
               </Button>
               <Button
                 variant="outline"
-                onClick={() => void downloadAllCleanZip()}
+                onClick={() => setFolderModalOpen(true)}
                 disabled={Boolean(batchZipProgress)}
               >
                 {batchZipProgress ? <LoaderCircle className="animate-spin" /> : <FolderArchive />}
@@ -1771,6 +1818,17 @@ export function ImageInspector({
           </div>
         </>
       )}
+      <FolderNameModal
+        open={folderModalOpen}
+        defaultFolderName={sanitizeDownloadFolderName(
+          startingPrefix.trim() || "studio-vault-clean",
+          "studio-vault-clean",
+        )}
+        description={`Scrub metadata from ${completedEntries.length} loaded file(s) and pack them into this folder.`}
+        confirmLabel="Clean & Download"
+        onConfirm={(payload) => void downloadAllCleanZip(payload)}
+        onCancel={() => setFolderModalOpen(false)}
+      />
     </main>
   );
 }

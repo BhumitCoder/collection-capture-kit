@@ -147,4 +147,34 @@ describe("Tree-structure folder cleaner", () => {
     const cleanedVideoBytes = await archive.file("ER-1/times-ER-OV-1.webm")!.async("uint8array");
     expect(new TextDecoder("latin1").decode(cleanedVideoBytes)).not.toContain("Chrome");
   });
+
+  it("overrides top root folder cleanly when customRootFolder is specified", async () => {
+    const cleanJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xda, 0x00, 0x04, 0x01, 0x00, 0xff, 0xd9]);
+    const items = buildTreeItemsFromRawFiles([
+      {
+        blob: new Blob([cleanJpeg], { type: "image/jpeg" }),
+        relativePath: "old-folder/ER-1/ring.jpg",
+      },
+    ]);
+
+    const result = await cleanFolderTreeToZip(
+      items,
+      {
+        stripMetadata: true,
+        startingPrefix: "",
+        outputFormat: "original",
+        maxDimension: 0,
+        frameMode: "original",
+        includeNonImages: false,
+        neutralizeTimestamps: true,
+        customRootFolder: "Renamed Target Folder",
+      },
+      () => {},
+    );
+
+    expect(result.rootFolderName).toBe("Renamed Target Folder");
+    const archive = await JSZip.loadAsync(await readBlobAsArrayBuffer(result.blob));
+    expect(archive.file("Renamed Target Folder/ER-1/ring.jpg")).toBeTruthy();
+    expect(archive.file("old-folder/ER-1/ring.jpg")).toBeNull();
+  });
 });

@@ -530,4 +530,88 @@ describe("Studio Vault pages", () => {
     expect(screen.getByRole("button", { name: /image-sitemap\.xml/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Merchant TSV/i })).toBeInTheDocument();
   });
+
+  it("scans Any Weblink on / and asks for the download folder name before starting export", async () => {
+    const cleanJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xda, 0x00, 0x04, 0x01, 0x00, 0xff, 0xd9]);
+    vi.stubGlobal("URL", {
+      ...URL,
+      createObjectURL: vi.fn(() => "blob:mock-zip"),
+      revokeObjectURL: vi.fn(),
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.startsWith("/api/shopify?")) {
+        return new Response(JSON.stringify({ collections: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.startsWith("/api/weblink?")) {
+        return new Response(
+          JSON.stringify({
+            kind: "webpage",
+            sourceUrl: "https://example.com/lookbook",
+            pageTitle: "Autumn Showcase",
+            assets: [
+              {
+                id: "img-1",
+                url: "https://cdn.example.com/hero.jpg",
+                kind: "image",
+                filename: "hero.jpg",
+                label: "Image 1 · Page Image",
+                sourceTag: "Page Image",
+              },
+              {
+                id: "vid-1",
+                url: "https://cdn.example.com/clip.mp4",
+                kind: "video",
+                filename: "clip.mp4",
+                label: "Video 1 · HTML5 Video",
+                sourceTag: "HTML5 Video",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("clip.mp4")) {
+        return new Response(new Uint8Array([1, 2, 3]), {
+          status: 200,
+          headers: { "Content-Type": "video/mp4" },
+        });
+      }
+      return new Response(cleanJpeg, {
+        status: 200,
+        headers: { "Content-Type": "image/jpeg" },
+      });
+    });
+
+    const router = createRouter({
+      routeTree,
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    render(<RouterProvider router={router} />);
+
+    fireEvent.click(await screen.findByRole("tab", { name: /Any Weblink/i }));
+    const linkInput = await screen.findByLabelText(/ANY WEBSITE OR MEDIA LINK/i);
+    fireEvent.change(linkInput, { target: { value: "https://example.com/lookbook" } });
+    fireEvent.click(screen.getByRole("button", { name: /Scan web link/i }));
+
+    expect(await screen.findByText("hero.jpg")).toBeInTheDocument();
+    expect(screen.getByText("clip.mp4")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Download all \(2\)/i }));
+    const folderInput = await screen.findByRole("textbox", { name: /Download folder name/i });
+    fireEvent.change(folderInput, { target: { value: "Custom Lookbook Folder" } });
+    fireEvent.click(screen.getByRole("button", { name: /Start Download/i }));
+
+    await waitFor(
+      () => {
+        expect(
+          screen.getByText(/Downloaded 2 media file\(s\) into folder "Custom Lookbook Folder"/i),
+        ).toBeInTheDocument();
+      },
+      { timeout: 4000 },
+    );
+  });
 });

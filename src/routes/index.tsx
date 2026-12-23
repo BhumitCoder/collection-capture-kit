@@ -10,6 +10,7 @@ import {
   Eye,
   Flame,
   Gem,
+  Globe,
   Image as ImageIcon,
   LoaderCircle,
   LockKeyhole,
@@ -24,6 +25,7 @@ import {
 } from "lucide-react";
 
 import { AppShell } from "@/components/app-shell";
+import { FolderNameModal, type FolderNameConfirmPayload } from "@/components/folder-name-modal";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -35,6 +37,11 @@ import {
   subscribeExportJobs,
   type ExportJobRecord,
 } from "@/lib/export-jobs";
+import {
+  pickLocalParentDirectory,
+  saveZipArchiveToDirectory,
+  type LocalDirectoryHandle,
+} from "@/lib/folder-download";
 import type { ImageFrameMode, ImageOutputFormat } from "@/lib/image-forensics";
 import { slugifySeo } from "@/lib/seo-kit";
 import {
@@ -52,7 +59,9 @@ import {
   getProductAssets,
   getStoreOrigin,
   NO_CLEAN_OPTIONS,
+  parseStoreLinkTarget,
   resolveFilenameMode,
+  sanitizeDownloadFolderName,
   SHOPIFY_PAGE_SIZE,
   type ArchiveCleanOptions,
   type ArchiveFilenameMode,
@@ -63,6 +72,12 @@ import {
   type ShopifyProductDetail,
   type ShopifyProductSummary,
 } from "@/lib/shopify-storefront";
+import {
+  createWeblinkArchive,
+  scanWeblinkUrl,
+  type WeblinkAsset,
+  type WeblinkScanResult,
+} from "@/lib/weblink-grabber";
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -678,6 +693,22 @@ function Index() {
   );
   const [cleanOptions, setCleanOptions] = useState<ArchiveCleanOptions>(getInitialCleanOptions);
   const [recentJobs, setRecentJobs] = useState<ExportJobRecord[]>(() => loadExportJobs());
+  const [sourceMode, setSourceMode] = useState<"shopify" | "weblink">("shopify");
+  const [weblinkInput, setWeblinkInput] = useState("");
+  const [weblinkScan, setWeblinkScan] = useState<WeblinkScanResult | null>(null);
+  const [weblinkLoading, setWeblinkLoading] = useState(false);
+  const [weblinkSearch, setWeblinkSearch] = useState("");
+  const [weblinkFilterChip, setWeblinkFilterChip] = useState<
+    "all" | "images" | "videos" | "selected"
+  >("all");
+  const [selectedWeblinkIds, setSelectedWeblinkIds] = useState<Set<string>>(new Set());
+  const [weblinkPreviewAsset, setWeblinkPreviewAsset] = useState<WeblinkAsset | null>(null);
+  const [nonShopifyFallbackUrl, setNonShopifyFallbackUrl] = useState("");
+  const [folderPrompt, setFolderPrompt] = useState<{
+    scope: "selected" | "collection" | "checked-collections" | "weblink-selected" | "weblink-all";
+    defaultFolderName: string;
+    description: string;
+  } | null>(null);
   const [previewProduct, setPreviewProduct] = useState<{
     summary: ShopifyProductSummary;
     detail: ShopifyProductDetail | null;
@@ -689,6 +720,7 @@ function Index() {
   const productsAbortRef = useRef<AbortController | null>(null);
   const exportAbortRef = useRef<AbortController | null>(null);
   const selectAllAbortRef = useRef<AbortController | null>(null);
+  const weblinkAbortRef = useRef<AbortController | null>(null);
   const productsLoadSentinelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -769,6 +801,31 @@ function Index() {
     filteredCollections.length > 0 &&
     filteredCollections.every((collection) => selectedCollectionHandles.has(collection.handle));
 
+  const weblinkAssets = useMemo(() => weblinkScan?.assets ?? [], [weblinkScan]);
+  const filteredWeblinkAssets = useMemo(() => {
+    const q = weblinkSearch.trim().toLowerCase();
+    return weblinkAssets.filter((asset) => {
+      if (weblinkFilterChip === "images" && asset.kind !== "image") return false;
+      if (weblinkFilterChip === "videos" && asset.kind !== "video") return false;
+      if (weblinkFilterChip === "selected" && !selectedWeblinkIds.has(asset.id)) return false;
+      if (!q) return true;
+      return (
+        asset.filename.toLowerCase().includes(q) ||
+        asset.label.toLowerCase().includes(q) ||
+        asset.url.toLowerCase().includes(q)
+      );
+    });
+  }, [selectedWeblinkIds, weblinkAssets, weblinkFilterChip, weblinkSearch]);
+
+  const selectedWeblinkAssets = useMemo(
+    () => weblinkAssets.filter((asset) => selectedWeblinkIds.has(asset.id)),
+    [selectedWeblinkIds, weblinkAssets],
+  );
+
+  const allVisibleWeblinkSelected =
+    filteredWeblinkAssets.length > 0 &&
+    filteredWeblinkAssets.every((asset) => selectedWeblinkIds.has(asset.id));
+
   const openCollection = useCallback(async (collection: ShopifyCollection, storeOrigin: string) => {
     productsAbortRef.current?.abort();
     const controller = new AbortController();
@@ -809,12 +866,13 @@ function Index() {
   }, []);
 
   const loadCollectionList = useCallback(
-    async (nextStore: string) => {
+    async (nextStore: string, isUserSubmit = false) => {
       collectionsAbortRef.current?.abort();
       productsAbortRef.current?.abort();
       selectAllAbortRef.current?.abort();
       setSelectingAllProducts(false);
       setBulkSelectionStatus("");
+      setNonShopifyFallbackUrl("");
       const controller = new AbortController();
       collectionsAbortRef.current = controller;
 
@@ -824,7 +882,8 @@ function Index() {
       setNotice("");
 
       try {
-        const origin = getStoreOrigin(nextStore);
+        const parsedTarget = parseStoreLinkTarget(nextStore);
+        const origin = parsedTarget.origin;
         setStoreInput(origin);
         persistStoreAddress(origin);
 
@@ -845,9 +904,16 @@ function Index() {
           setNotice("No public collections were found for this store.");
           return;
         }
-        const firstCollection = sorted.find((collection) => collection.products_count > 0);
+        const matchedCollection = parsedTarget.collectionHandle
+          ? sorted.find((collection) => collection.handle === parsedTarget.collectionHandle)
+          : undefined;
+        const firstCollection =
+          matchedCollection ?? sorted.find((collection) => collection.products_count > 0);
         if (firstCollection) {
           void openCollection(firstCollection, origin);
+        }
+        if (parsedTarget.productHandle) {
+          setProductSearch(parsedTarget.productHandle);
         }
       } catch (cause) {
         if (controller.signal.aborted || isAbortError(cause)) return;
@@ -856,7 +922,14 @@ function Index() {
         setProducts([]);
         setSelectedCollectionHandles(new Set());
         setSelectedProductsByCollection(new Map());
-        setError(cause instanceof Error ? cause.message : "Could not read this store.");
+        const errMessage = cause instanceof Error ? cause.message : "Could not read this store.";
+        setError(errMessage);
+        if (isUserSubmit && /did not return public shopify|returned 404/i.test(errMessage)) {
+          const normalizedLink = nextStore.trim().includes("://")
+            ? nextStore.trim()
+            : `https://${nextStore.trim()}`;
+          setNonShopifyFallbackUrl(normalizedLink);
+        }
       } finally {
         if (collectionsAbortRef.current === controller) {
           setLoadingCollections(false);
@@ -866,6 +939,45 @@ function Index() {
     [openCollection],
   );
 
+  const loadWeblink = useCallback(async (rawUrl: string) => {
+    weblinkAbortRef.current?.abort();
+    const controller = new AbortController();
+    weblinkAbortRef.current = controller;
+
+    setSourceMode("weblink");
+    setWeblinkInput(rawUrl);
+    setWeblinkLoading(true);
+    setError("");
+    setNotice("");
+    setNonShopifyFallbackUrl("");
+    setWeblinkSearch("");
+    setWeblinkFilterChip("all");
+
+    try {
+      const result = await scanWeblinkUrl(rawUrl, controller.signal);
+      if (controller.signal.aborted) return;
+      setWeblinkScan(result);
+      setSelectedWeblinkIds(new Set());
+      if (result.assets.length === 0) {
+        setNotice("No public images or videos were found on that link.");
+      } else {
+        const videoCount = result.assets.filter((item) => item.kind === "video").length;
+        const imageCount = result.assets.length - videoCount;
+        setNotice(
+          `Found ${imageCount} image${imageCount === 1 ? "" : "s"} and ${videoCount} video${videoCount === 1 ? "" : "s"} from ${result.pageTitle}.`,
+        );
+      }
+    } catch (cause) {
+      if (controller.signal.aborted || isAbortError(cause)) return;
+      setWeblinkScan(null);
+      setError(cause instanceof Error ? cause.message : "Could not scan this web link.");
+    } finally {
+      if (weblinkAbortRef.current === controller) {
+        setWeblinkLoading(false);
+      }
+    }
+  }, []);
+
   useEffect(() => {
     void loadCollectionList(getInitialStoreAddress());
     return () => {
@@ -873,6 +985,7 @@ function Index() {
       productsAbortRef.current?.abort();
       exportAbortRef.current?.abort();
       selectAllAbortRef.current?.abort();
+      weblinkAbortRef.current?.abort();
     };
   }, [loadCollectionList]);
 
@@ -1114,14 +1227,42 @@ function Index() {
     }
   };
 
+  const toggleWeblinkAsset = (id: string) => {
+    setSelectedWeblinkIds((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleVisibleWeblinkAssets = () => {
+    setSelectedWeblinkIds((current) => {
+      const next = new Set(current);
+      if (allVisibleWeblinkSelected) {
+        filteredWeblinkAssets.forEach((asset) => next.delete(asset.id));
+      } else {
+        filteredWeblinkAssets.forEach((asset) => next.add(asset.id));
+      }
+      return next;
+    });
+  };
+
   const cancelExport = () => {
     exportAbortRef.current?.abort();
   };
 
-  const exportProducts = async () => {
+  const exportProducts = async (
+    customFolderName: string,
+    pickedDir: LocalDirectoryHandle | null,
+  ) => {
     if (selectedProductSelections.length === 0 || exporting || selectingAllProducts) return;
     const firstSelection = selectedProductSelections[0];
     if (!firstSelection) return;
+    const effectiveClean: ArchiveCleanOptions = {
+      ...cleanOptions,
+      customFolderName,
+    };
     const controller = new AbortController();
     exportAbortRef.current = controller;
     setExporting(true);
@@ -1133,7 +1274,7 @@ function Index() {
       productCount: selectedProductsCount,
       asset: 0,
       assetCount: 0,
-      label: "Preparing product list",
+      label: `Preparing ${customFolderName}/`,
       phase: "products",
       filesDownloaded: 0,
       filesTotal: 0,
@@ -1149,20 +1290,26 @@ function Index() {
         selectedProductSelections,
         setProgress,
         controller.signal,
-        cleanOptions,
+        effectiveClean,
       );
       const archiveFilename = getArchiveDownloadFilename(
         selectedProductSelections.length > 1
           ? "selected-collections"
           : firstSelection.collection.handle,
-        cleanOptions,
+        effectiveClean,
       );
-      downloadArchive(blob, archiveFilename);
-      setNotice(formatExportNotice(result, cleanOptions, "selected"));
+      let savedNote = "";
+      if (pickedDir) {
+        const saved = await saveZipArchiveToDirectory(pickedDir, customFolderName, blob);
+        savedNote = ` Saved directly to ${pickedDir.name}/${saved.targetFolderName}/ (${saved.filesWritten} files).`;
+      } else {
+        downloadArchive(blob, archiveFilename);
+      }
+      setNotice(formatExportNotice(result, effectiveClean, "selected") + savedNote);
       setExportIssues({ count: result.skipped, messages: result.failures ?? [] });
       recordExportJob({
-        action: isCleanModeActive(cleanOptions) ? "Clean A–Z Export" : "Media Export ZIP",
-        target: `${result.products} selected product(s)`,
+        action: isCleanModeActive(effectiveClean) ? "Clean A–Z Export" : "Media Export ZIP",
+        target: `${customFolderName}/ (${result.products} product(s))`,
         status: result.skipped > 0 ? "partial" : "succeeded",
         done: result.files,
         failed: result.skipped,
@@ -1174,7 +1321,7 @@ function Index() {
         setNotice("Export cancelled.");
         recordExportJob({
           action: "Selected Export ZIP",
-          target: `${selectedProductsCount} products`,
+          target: `${customFolderName}/ (${selectedProductsCount} products)`,
           status: "cancelled",
           done: progress?.filesDownloaded ?? 0,
           failed: progress?.filesSkipped ?? 0,
@@ -1190,8 +1337,15 @@ function Index() {
     }
   };
 
-  const exportVisibleCollection = async () => {
+  const exportVisibleCollection = async (
+    customFolderName: string,
+    pickedDir: LocalDirectoryHandle | null,
+  ) => {
     if (!activeCollection || exporting || selectingAllProducts || products.length === 0) return;
+    const effectiveClean: ArchiveCleanOptions = {
+      ...cleanOptions,
+      customFolderName,
+    };
     const controller = new AbortController();
     exportAbortRef.current = controller;
     setExporting(true);
@@ -1204,7 +1358,7 @@ function Index() {
       productCount: estTotal,
       asset: 0,
       assetCount: 0,
-      label: "Finding collection products",
+      label: `Finding products for ${customFolderName}/`,
       phase: "products",
       filesDownloaded: 0,
       filesTotal: 0,
@@ -1235,7 +1389,7 @@ function Index() {
           productCount: nextCount,
           asset: 0,
           assetCount: 0,
-          label: "Finding collection products",
+          label: `Finding products for ${customFolderName}/`,
           phase: "products",
           filesDownloaded: 0,
           filesTotal: 0,
@@ -1258,15 +1412,21 @@ function Index() {
         allProducts,
         setProgress,
         controller.signal,
-        cleanOptions,
+        effectiveClean,
       );
-      const archiveFilename = getArchiveDownloadFilename(activeCollection.handle, cleanOptions);
-      downloadArchive(blob, archiveFilename);
-      setNotice(formatExportNotice(result, cleanOptions, "collection"));
+      const archiveFilename = getArchiveDownloadFilename(activeCollection.handle, effectiveClean);
+      let savedNote = "";
+      if (pickedDir) {
+        const saved = await saveZipArchiveToDirectory(pickedDir, customFolderName, blob);
+        savedNote = ` Saved directly to ${pickedDir.name}/${saved.targetFolderName}/ (${saved.filesWritten} files).`;
+      } else {
+        downloadArchive(blob, archiveFilename);
+      }
+      setNotice(formatExportNotice(result, effectiveClean, "collection") + savedNote);
       setExportIssues({ count: result.skipped, messages: result.failures ?? [] });
       recordExportJob({
-        action: isCleanModeActive(cleanOptions) ? "Clean A–Z Collection" : "Collection Media ZIP",
-        target: activeCollection.title,
+        action: isCleanModeActive(effectiveClean) ? "Clean A–Z Collection" : "Collection Media ZIP",
+        target: `${customFolderName}/ (${activeCollection.title})`,
         status: result.skipped > 0 ? "partial" : "succeeded",
         done: result.files,
         failed: result.skipped,
@@ -1286,8 +1446,15 @@ function Index() {
     }
   };
 
-  const exportCheckedCollections = async () => {
+  const exportCheckedCollections = async (
+    customFolderName: string,
+    pickedDir: LocalDirectoryHandle | null,
+  ) => {
     if (selectedCollections.length === 0 || exporting || selectingAllProducts) return;
+    const effectiveClean: ArchiveCleanOptions = {
+      ...cleanOptions,
+      customFolderName,
+    };
     const controller = new AbortController();
     exportAbortRef.current = controller;
     setExporting(true);
@@ -1300,7 +1467,7 @@ function Index() {
       productCount: estTotal,
       asset: 0,
       assetCount: 0,
-      label: "Gathering selected collections",
+      label: `Gathering collections for ${customFolderName}/`,
       phase: "products",
       filesDownloaded: 0,
       filesTotal: 0,
@@ -1357,19 +1524,27 @@ function Index() {
         selections,
         setProgress,
         controller.signal,
-        cleanOptions,
+        effectiveClean,
       );
       const firstHandle = selections[0]?.collection.handle ?? "selected-collections";
       const archiveFilename = getArchiveDownloadFilename(
         selections.length > 1 ? "selected-collections" : firstHandle,
-        cleanOptions,
+        effectiveClean,
       );
-      downloadArchive(blob, archiveFilename);
-      setNotice(formatExportNotice(result, cleanOptions, "collection"));
+      let savedNote = "";
+      if (pickedDir) {
+        const saved = await saveZipArchiveToDirectory(pickedDir, customFolderName, blob);
+        savedNote = ` Saved directly to ${pickedDir.name}/${saved.targetFolderName}/ (${saved.filesWritten} files).`;
+      } else {
+        downloadArchive(blob, archiveFilename);
+      }
+      setNotice(formatExportNotice(result, effectiveClean, "collection") + savedNote);
       setExportIssues({ count: result.skipped, messages: result.failures ?? [] });
       recordExportJob({
-        action: isCleanModeActive(cleanOptions) ? "Multi-Collection Clean" : "Multi-Collection ZIP",
-        target: `${selections.length} collection(s)`,
+        action: isCleanModeActive(effectiveClean)
+          ? "Multi-Collection Clean"
+          : "Multi-Collection ZIP",
+        target: `${customFolderName}/ (${selections.length} collection(s))`,
         status: result.skipped > 0 ? "partial" : "succeeded",
         done: result.files,
         failed: result.skipped,
@@ -1388,6 +1563,165 @@ function Index() {
       exportAbortRef.current = null;
       setExporting(false);
       setProgress(null);
+    }
+  };
+
+  const exportWeblinkAssets = async (
+    targetAssets: WeblinkAsset[],
+    customFolderName: string,
+    pickedDir: LocalDirectoryHandle | null,
+  ) => {
+    if (!weblinkScan || targetAssets.length === 0 || exporting) return;
+    const effectiveClean: ArchiveCleanOptions = {
+      ...cleanOptions,
+      customFolderName,
+    };
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+    setExporting(true);
+    setError("");
+    setNotice("");
+    setExportIssues(null);
+    setProgress({
+      product: 1,
+      productCount: 1,
+      asset: 0,
+      assetCount: targetAssets.length,
+      label: `Downloading to ${customFolderName}/`,
+      phase: "media",
+      filesDownloaded: 0,
+      filesTotal: targetAssets.length,
+      filesSkipped: 0,
+      bytesDownloaded: 0,
+    });
+
+    try {
+      const { blob, result, folderName } = await createWeblinkArchive(
+        weblinkScan,
+        targetAssets,
+        setProgress,
+        controller.signal,
+        effectiveClean,
+      );
+      let savedNote = ` (${folderName}.zip -> ${folderName}/)`;
+      if (pickedDir) {
+        const saved = await saveZipArchiveToDirectory(pickedDir, folderName, blob);
+        savedNote = ` · Saved directly to ${pickedDir.name}/${saved.targetFolderName}/ (${saved.filesWritten} files).`;
+      } else {
+        downloadArchive(blob, `${folderName}.zip`);
+      }
+      setNotice(
+        `Downloaded ${result.files} media file(s) into folder "${folderName}"${
+          result.cleanedImages ? ` · ${result.cleanedImages} scrubbed A–Z` : ""
+        }${savedNote}`,
+      );
+      setExportIssues({ count: result.skipped, messages: result.failures ?? [] });
+      recordExportJob({
+        action: isCleanModeActive(effectiveClean) ? "Weblink Clean Export" : "Weblink Media ZIP",
+        target: `${folderName}/ (${result.files} files)`,
+        status: result.skipped > 0 ? "partial" : "succeeded",
+        done: result.files,
+        failed: result.skipped,
+        total: result.files + result.skipped,
+        bytesLabel: formatProgressBytes(blob.size),
+      });
+    } catch (cause) {
+      if (controller.signal.aborted || isAbortError(cause)) {
+        setNotice("Weblink export cancelled.");
+      } else {
+        setError(cause instanceof Error ? cause.message : "Could not export web link media.");
+      }
+    } finally {
+      exportAbortRef.current = null;
+      setExporting(false);
+      setProgress(null);
+    }
+  };
+
+  const requestDownload = (
+    scope: "selected" | "collection" | "checked-collections" | "weblink-selected" | "weblink-all",
+  ) => {
+    if (exporting || selectingAllProducts) return;
+    if (scope === "selected") {
+      const firstSel = selectedProductSelections[0];
+      const baseName =
+        selectedProductSelections.length > 1
+          ? "selected-collections"
+          : firstSel?.collection.title || firstSel?.collection.handle || "selected-products";
+      setFolderPrompt({
+        scope,
+        defaultFolderName: sanitizeDownloadFolderName(baseName, "selected-products"),
+        description: `Download ${selectedProductsCount} selected product(s) inside this folder name.`,
+      });
+    } else if (scope === "collection" && activeCollection) {
+      setFolderPrompt({
+        scope,
+        defaultFolderName: sanitizeDownloadFolderName(
+          activeCollection.title || activeCollection.handle,
+          "collection-export",
+        ),
+        description: `Download the full "${activeCollection.title}" collection into this folder name.`,
+      });
+    } else if (scope === "checked-collections" && selectedCollections.length > 0) {
+      const baseName =
+        selectedCollections.length === 1
+          ? selectedCollections[0]?.title || selectedCollections[0]?.handle || "collection-export"
+          : "selected-collections";
+      setFolderPrompt({
+        scope,
+        defaultFolderName: sanitizeDownloadFolderName(baseName, "selected-collections"),
+        description: `Download ${selectedCollections.length} checked collection(s) into this folder name.`,
+      });
+    } else if (scope === "weblink-selected" && weblinkScan && selectedWeblinkAssets.length > 0) {
+      setFolderPrompt({
+        scope,
+        defaultFolderName: sanitizeDownloadFolderName(
+          weblinkScan.pageTitle || "weblink-media",
+          "weblink-media",
+        ),
+        description: `Download ${selectedWeblinkAssets.length} selected media file(s) from the link into this folder name.`,
+      });
+    } else if (scope === "weblink-all" && weblinkScan && weblinkAssets.length > 0) {
+      setFolderPrompt({
+        scope,
+        defaultFolderName: sanitizeDownloadFolderName(
+          weblinkScan.pageTitle || "weblink-media",
+          "weblink-media",
+        ),
+        description: `Download all ${weblinkAssets.length} image(s) & video(s) from the link into this folder name.`,
+      });
+    }
+  };
+
+  const handleConfirmFolderPrompt = async ({
+    folderName,
+    saveDirectToFolder,
+  }: FolderNameConfirmPayload) => {
+    if (!folderPrompt) return;
+    let pickedDir: LocalDirectoryHandle | null = null;
+    if (saveDirectToFolder) {
+      try {
+        pickedDir = await pickLocalParentDirectory();
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : "Could not open PC folder picker.");
+        return;
+      }
+      if (!pickedDir) return;
+    }
+
+    const activePrompt = folderPrompt;
+    setFolderPrompt(null);
+
+    if (activePrompt.scope === "selected") {
+      await exportProducts(folderName, pickedDir);
+    } else if (activePrompt.scope === "collection") {
+      await exportVisibleCollection(folderName, pickedDir);
+    } else if (activePrompt.scope === "checked-collections") {
+      await exportCheckedCollections(folderName, pickedDir);
+    } else if (activePrompt.scope === "weblink-selected") {
+      await exportWeblinkAssets(selectedWeblinkAssets, folderName, pickedDir);
+    } else if (activePrompt.scope === "weblink-all") {
+      await exportWeblinkAssets(weblinkAssets, folderName, pickedDir);
     }
   };
 
@@ -1495,142 +1829,242 @@ function Index() {
           <aside className="collection-sidebar saas-card">
             <div className="sidebar-heading">
               <div>
-                <div className="eyebrow">STORE LIBRARY</div>
-                <h1>Collections</h1>
+                <div className="eyebrow">
+                  {sourceMode === "weblink" ? "ANY WEBLINK" : "STORE LIBRARY"}
+                </div>
+                <h1>{sourceMode === "weblink" ? "Weblink Grabber" : "Collections"}</h1>
               </div>
               <Badge variant="outline" className="count-badge">
-                {collections.length}
+                {sourceMode === "weblink" ? weblinkAssets.length : collections.length}
               </Badge>
             </div>
-            <form
-              className="store-form"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void loadCollectionList(storeInput);
-              }}
-            >
-              <label htmlFor="store-url">STORE ADDRESS</label>
-              <div className="store-input-row">
-                <Input
-                  id="store-url"
-                  value={storeInput}
-                  onChange={(event) => setStoreInput(event.target.value)}
-                  placeholder="your-store.myshopify.com"
-                />
-                <Button
-                  type="submit"
-                  variant="outline"
-                  size="icon"
-                  aria-label="Load store"
-                  title="Load store"
-                  disabled={loadingCollections}
-                >
-                  {loadingCollections ? <LoaderCircle className="animate-spin" /> : <ArrowRight />}
-                </Button>
-              </div>
-            </form>
-            <div className="sidebar-search">
-              <Search aria-hidden="true" />
-              <Input
-                value={collectionSearch}
-                onChange={(event) => setCollectionSearch(event.target.value)}
-                placeholder="Deep search collections…"
-                aria-label="Find a collection"
-              />
-              {collectionSearch && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  aria-label="Clear collection search"
-                  onClick={() => setCollectionSearch("")}
-                >
-                  <X />
-                </Button>
-              )}
-            </div>
-            <div className="collection-selection-toolbar">
-              <span>{selectedCollectionHandles.size} selected</span>
-              <Button
+            <div className="source-mode-tabs" role="tablist" aria-label="Import source mode">
+              <button
                 type="button"
-                variant="outline"
-                size="sm"
-                onClick={toggleVisibleCollections}
-                disabled={filteredCollections.length === 0}
+                role="tab"
+                aria-selected={sourceMode === "shopify"}
+                className={sourceMode === "shopify" ? "is-active" : ""}
+                onClick={() => {
+                  setSourceMode("shopify");
+                  setError("");
+                }}
               >
-                {allVisibleCollectionsSelected ? "Clear all" : "Select all"}
-              </Button>
+                <Gem aria-hidden="true" /> Shopify Store
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sourceMode === "weblink"}
+                className={sourceMode === "weblink" ? "is-active" : ""}
+                onClick={() => {
+                  setSourceMode("weblink");
+                  setError("");
+                }}
+              >
+                <Globe aria-hidden="true" /> Any Weblink
+              </button>
             </div>
-            <div className="collection-list" aria-label="Collections">
-              {loadingCollections && collections.length === 0 ? (
-                <div className="sidebar-loading">
-                  <LoaderCircle className="animate-spin" /> Reading collections…
-                </div>
-              ) : filteredCollections.length === 0 ? (
-                <div className="sidebar-empty">No matching collections</div>
-              ) : (
-                filteredCollections.map((collection, index) => (
-                  <div
-                    key={collection.id}
-                    className={`collection-row ${activeCollection?.id === collection.id ? "is-active" : ""}`}
+
+            {sourceMode === "shopify" ? (
+              <form
+                className="store-form"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void loadCollectionList(storeInput, true);
+                }}
+              >
+                <label htmlFor="store-url">STORE ADDRESS</label>
+                <div className="store-input-row">
+                  <Input
+                    id="store-url"
+                    value={storeInput}
+                    onChange={(event) => setStoreInput(event.target.value)}
+                    placeholder="your-store.myshopify.com"
+                  />
+                  <Button
+                    type="submit"
+                    variant="outline"
+                    size="icon"
+                    aria-label="Load store"
+                    title="Load store"
+                    disabled={loadingCollections}
                   >
-                    <label className="collection-select">
-                      <input
-                        type="checkbox"
-                        aria-label={`Select collection ${collection.title}`}
-                        checked={selectedCollectionHandles.has(collection.handle)}
-                        onChange={(event) =>
-                          toggleCollection(collection.handle, event.target.checked)
-                        }
-                      />
-                    </label>
+                    {loadingCollections ? (
+                      <LoaderCircle className="animate-spin" />
+                    ) : (
+                      <ArrowRight />
+                    )}
+                  </Button>
+                </div>
+              </form>
+            ) : (
+              <form
+                className="store-form"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (weblinkInput.trim()) void loadWeblink(weblinkInput);
+                }}
+              >
+                <label htmlFor="any-weblink-url">ANY WEBSITE OR MEDIA LINK</label>
+                <div className="store-input-row">
+                  <Input
+                    id="any-weblink-url"
+                    value={weblinkInput}
+                    onChange={(event) => setWeblinkInput(event.target.value)}
+                    placeholder="https://example.com/gallery or .mp4/.jpg"
+                  />
+                  <Button
+                    type="submit"
+                    variant="outline"
+                    size="icon"
+                    aria-label="Scan web link"
+                    title="Scan web link"
+                    disabled={weblinkLoading || !weblinkInput.trim()}
+                  >
+                    {weblinkLoading ? <LoaderCircle className="animate-spin" /> : <ArrowRight />}
+                  </Button>
+                </div>
+              </form>
+            )}
+            {sourceMode === "shopify" ? (
+              <>
+                <div className="sidebar-search">
+                  <Search aria-hidden="true" />
+                  <Input
+                    value={collectionSearch}
+                    onChange={(event) => setCollectionSearch(event.target.value)}
+                    placeholder="Deep search collections…"
+                    aria-label="Find a collection"
+                  />
+                  {collectionSearch && (
                     <Button
                       type="button"
                       variant="ghost"
-                      className="collection-row-main"
-                      onClick={() => void openCollection(collection, store)}
+                      size="icon"
+                      aria-label="Clear collection search"
+                      onClick={() => setCollectionSearch("")}
                     >
-                      <span className="collection-thumbnail" aria-hidden="true">
-                        {collection.image?.src ? (
-                          <img
-                            src={getHighResolutionImageUrl(collection.image.src, store)}
-                            alt=""
-                            loading="lazy"
-                          />
-                        ) : (
-                          <Gem />
-                        )}
-                      </span>
-                      <span className="collection-index">{String(index + 1).padStart(2, "0")}</span>
-                      <span className="collection-copy">
-                        <span className="collection-title">{collection.title}</span>
-                        <span className="collection-count">
-                          {collection.products_count} products
-                        </span>
-                      </span>
-                      {activeCollection?.id === collection.id && (
-                        <ArrowRight className="row-arrow" />
-                      )}
+                      <X />
                     </Button>
+                  )}
+                </div>
+                <div className="collection-selection-toolbar">
+                  <span>{selectedCollectionHandles.size} selected</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={toggleVisibleCollections}
+                    disabled={filteredCollections.length === 0}
+                  >
+                    {allVisibleCollectionsSelected ? "Clear all" : "Select all"}
+                  </Button>
+                </div>
+                <div className="collection-list" aria-label="Collections">
+                  {loadingCollections && collections.length === 0 ? (
+                    <div className="sidebar-loading">
+                      <LoaderCircle className="animate-spin" /> Reading collections…
+                    </div>
+                  ) : filteredCollections.length === 0 ? (
+                    <div className="sidebar-empty">No matching collections</div>
+                  ) : (
+                    filteredCollections.map((collection, index) => (
+                      <div
+                        key={collection.id}
+                        className={`collection-row ${activeCollection?.id === collection.id ? "is-active" : ""}`}
+                      >
+                        <label className="collection-select">
+                          <input
+                            type="checkbox"
+                            aria-label={`Select collection ${collection.title}`}
+                            checked={selectedCollectionHandles.has(collection.handle)}
+                            onChange={(event) =>
+                              toggleCollection(collection.handle, event.target.checked)
+                            }
+                          />
+                        </label>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          className="collection-row-main"
+                          onClick={() => void openCollection(collection, store)}
+                        >
+                          <span className="collection-thumbnail" aria-hidden="true">
+                            {collection.image?.src ? (
+                              <img
+                                src={getHighResolutionImageUrl(collection.image.src, store)}
+                                alt=""
+                                loading="lazy"
+                              />
+                            ) : (
+                              <Gem />
+                            )}
+                          </span>
+                          <span className="collection-index">
+                            {String(index + 1).padStart(2, "0")}
+                          </span>
+                          <span className="collection-copy">
+                            <span className="collection-title">{collection.title}</span>
+                            <span className="collection-count">
+                              {collection.products_count} products
+                            </span>
+                          </span>
+                          {activeCollection?.id === collection.id && (
+                            <ArrowRight className="row-arrow" />
+                          )}
+                        </Button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="weblink-sidebar-note">
+                <p>
+                  Paste any public website URL or direct image/video link above to extract all
+                  photos and videos, scrub metadata A–Z, and download into a custom named folder.
+                </p>
+                {weblinkScan && (
+                  <div className="weblink-sidebar-stats">
+                    <strong>{weblinkScan.pageTitle}</strong>
+                    <span>
+                      {weblinkAssets.filter((a) => a.kind === "image").length} image(s) ·{" "}
+                      {weblinkAssets.filter((a) => a.kind === "video").length} video(s)
+                    </span>
                   </div>
-                ))
-              )}
-            </div>
+                )}
+              </div>
+            )}
             <div className="sidebar-footer">
-              <ShieldCheck aria-hidden="true" /> Public storefront media only
+              <ShieldCheck aria-hidden="true" /> Public storefront &amp; HTTPS media only
             </div>
           </aside>
 
           <section className="catalog-area">
             {error && (
               <div className="message message-error" role="alert">
-                <span>{error}</span>
+                <div className="message-error-body">
+                  <span>{error}</span>
+                  {nonShopifyFallbackUrl && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void loadWeblink(nonShopifyFallbackUrl)}
+                    >
+                      <Globe aria-hidden="true" /> Scan as Any Weblink instead
+                    </Button>
+                  )}
+                </div>
                 <Button
                   type="button"
                   variant="ghost"
                   size="icon"
                   aria-label="Dismiss error"
-                  onClick={() => setError("")}
+                  onClick={() => {
+                    setError("");
+                    setNonShopifyFallbackUrl("");
+                  }}
                 >
                   <X />
                 </Button>
@@ -1677,7 +2111,172 @@ function Index() {
               </div>
             )}
 
-            {activeCollection ? (
+            {sourceMode === "weblink" ? (
+              weblinkScan ? (
+                <>
+                  <section className="saas-card weblink-summary-card">
+                    <div>
+                      <div className="eyebrow">ANY WEBLINK MEDIA GRABBER</div>
+                      <h2>{weblinkScan.pageTitle}</h2>
+                      <p className="weblink-source-url">{weblinkScan.sourceUrl}</p>
+                    </div>
+                    <Badge variant="outline">
+                      {weblinkAssets.length} media file{weblinkAssets.length === 1 ? "" : "s"}
+                    </Badge>
+                  </section>
+
+                  <div className="catalog-toolbar">
+                    <div className="toolbar-title">
+                      <div className="eyebrow">
+                        EXTRACTED MEDIA ({filteredWeblinkAssets.length} SHOWN)
+                      </div>
+                      <h2>
+                        {weblinkAssets.length} <span>files</span>
+                      </h2>
+                    </div>
+                    <div className="toolbar-actions">
+                      <div className="product-search">
+                        <Search aria-hidden="true" />
+                        <Input
+                          aria-label="Filter web link media"
+                          placeholder="Search filename, type or URL…"
+                          value={weblinkSearch}
+                          onChange={(event) => setWeblinkSearch(event.target.value)}
+                        />
+                        {weblinkSearch && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            aria-label="Clear web link search"
+                            onClick={() => setWeblinkSearch("")}
+                          >
+                            <X />
+                          </Button>
+                        )}
+                      </div>
+                      <div className="clean-chips">
+                        {(
+                          [
+                            { id: "all", label: "All" },
+                            { id: "images", label: "Images" },
+                            { id: "videos", label: "Videos" },
+                            { id: "selected", label: "Selected" },
+                          ] as const
+                        ).map((chip) => (
+                          <button
+                            key={chip.id}
+                            type="button"
+                            className={weblinkFilterChip === chip.id ? "is-selected" : ""}
+                            onClick={() => setWeblinkFilterChip(chip.id)}
+                          >
+                            {chip.label}
+                          </button>
+                        ))}
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="select-all-button"
+                        onClick={toggleVisibleWeblinkAssets}
+                        disabled={filteredWeblinkAssets.length === 0}
+                      >
+                        {allVisibleWeblinkSelected ? <CheckCheck /> : <Check />}{" "}
+                        {allVisibleWeblinkSelected ? "Clear" : "Select all"}
+                      </Button>
+                    </div>
+                  </div>
+
+                  {filteredWeblinkAssets.length === 0 ? (
+                    <div className="product-empty saas-card">
+                      <Globe aria-hidden="true" />
+                      <h3>No media items found</h3>
+                      <p>Try another filter or scan a page with public images or videos.</p>
+                    </div>
+                  ) : (
+                    <div className="product-grid">
+                      {filteredWeblinkAssets.map((asset, index) => {
+                        const checked = selectedWeblinkIds.has(asset.id);
+                        return (
+                          <article
+                            key={asset.id}
+                            className={`product-card saas-card ${checked ? "is-selected" : ""}`}
+                          >
+                            <button
+                              type="button"
+                              className="product-image-button"
+                              onClick={() => toggleWeblinkAsset(asset.id)}
+                              aria-label={`${checked ? "Deselect" : "Select"} ${asset.filename}`}
+                            >
+                              {asset.kind === "video" ? (
+                                <video src={asset.url} muted preload="metadata" />
+                              ) : (
+                                <img
+                                  src={asset.url}
+                                  alt={asset.filename}
+                                  loading={index > 5 ? "lazy" : "eager"}
+                                />
+                              )}
+                              <span className={`product-check ${checked ? "checked" : ""}`}>
+                                {checked && <Check aria-hidden="true" />}
+                              </span>
+                              <span className="product-image-count">
+                                {asset.kind === "video" ? (
+                                  <Video aria-hidden="true" />
+                                ) : (
+                                  <ImageIcon aria-hidden="true" />
+                                )}{" "}
+                                {asset.kind.toUpperCase()}
+                              </span>
+                            </button>
+                            <div className="product-card-info">
+                              <div className="product-card-meta-row">
+                                <span className="product-vendor">{asset.sourceTag}</span>
+                              </div>
+                              <h3>{asset.filename}</h3>
+                              <span className="product-handle">{asset.label}</span>
+                              <div className="product-card-mini-actions">
+                                <button
+                                  type="button"
+                                  className="product-inspect-link"
+                                  onClick={() => setWeblinkPreviewAsset(asset)}
+                                >
+                                  <Eye aria-hidden="true" /> Preview
+                                </button>
+                                <Link
+                                  to="/inspect"
+                                  search={{ url: asset.url }}
+                                  className="product-inspect-link"
+                                >
+                                  <ScanSearch aria-hidden="true" /> Inspect
+                                </Link>
+                              </div>
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="empty-library saas-card">
+                  <div className="empty-orbit">
+                    <Globe aria-hidden="true" />
+                  </div>
+                  <div className="eyebrow">ANY WEBLINK DOWNLOADER</div>
+                  <h2>
+                    Paste any public link
+                    <br />
+                    &amp; save into a folder.
+                  </h2>
+                  <p>
+                    Enter any webpage or direct image/video HTTPS link on the left. Before download
+                    starts, choose the exact folder name for your clean files.
+                  </p>
+                </div>
+              )
+            ) : activeCollection ? (
               <>
                 <div className="breadcrumb-line">
                   <Button
@@ -2092,7 +2691,7 @@ function Index() {
         </div>
       )}
 
-      {selectedProductsCount > 0 && (
+      {sourceMode === "shopify" && selectedProductsCount > 0 && (
         <div className="download-dock">
           <div className="dock-selection">
             <span className="dock-check">
@@ -2151,7 +2750,7 @@ function Index() {
               variant="outline"
               size="sm"
               className="download-current"
-              onClick={() => void exportProducts()}
+              onClick={() => requestDownload("selected")}
               disabled={exporting}
             >
               {exporting ? <LoaderCircle className="animate-spin" /> : <ArrowDownToLine />} Download
@@ -2161,7 +2760,7 @@ function Index() {
               type="button"
               size="sm"
               className="download-collection"
-              onClick={() => void exportVisibleCollection()}
+              onClick={() => requestDownload("collection")}
               disabled={exporting || products.length === 0}
             >
               {exporting ? <LoaderCircle className="animate-spin" /> : <ArrowDownToLine />} Download
@@ -2171,7 +2770,8 @@ function Index() {
         </div>
       )}
 
-      {selectedProductsCount === 0 &&
+      {sourceMode === "shopify" &&
+        selectedProductsCount === 0 &&
         ((activeCollection && products.length > 0) || selectedCollections.length > 0) && (
           <div className="download-nudge">
             {exporting ? (
@@ -2229,7 +2829,7 @@ function Index() {
                   variant="outline"
                   size="sm"
                   className="download-current"
-                  onClick={() => void exportVisibleCollection()}
+                  onClick={() => requestDownload("collection")}
                   disabled={exporting}
                 >
                   {exporting ? <LoaderCircle className="animate-spin" /> : <ArrowDownToLine />}{" "}
@@ -2241,7 +2841,7 @@ function Index() {
                   type="button"
                   size="sm"
                   className="download-collection"
-                  onClick={() => void exportCheckedCollections()}
+                  onClick={() => requestDownload("checked-collections")}
                   disabled={exporting || selectingAllProducts}
                 >
                   {exporting ? <LoaderCircle className="animate-spin" /> : <ArrowDownToLine />}{" "}
@@ -2252,6 +2852,112 @@ function Index() {
             </div>
           </div>
         )}
+
+      {sourceMode === "weblink" && weblinkScan && weblinkAssets.length > 0 && (
+        <div className="download-dock">
+          <div className="dock-selection">
+            <span className="dock-check">
+              <Globe aria-hidden="true" />
+            </span>
+            {selectedWeblinkAssets.length > 0 ? (
+              <>
+                <strong>{selectedWeblinkAssets.length}</strong> of {weblinkAssets.length} selected
+              </>
+            ) : (
+              <>
+                <strong>{weblinkAssets.length}</strong> web media ready
+              </>
+            )}
+          </div>
+          {exporting && (
+            <div className="export-progress" role="status" aria-live="polite">
+              <LoaderCircle className="animate-spin" />
+              <div className="export-progress-copy">
+                <span>{progress?.label ?? "Downloading to folder…"}</span>
+                <span>{formatProgressDetails(progress)}</span>
+              </div>
+              <span>{progressPercent}</span>
+            </div>
+          )}
+          <div className="dock-actions">
+            <CleanExportControl
+              options={cleanOptions}
+              onChange={updateCleanOptions}
+              disabled={exporting}
+            />
+            {exporting && (
+              <Button type="button" variant="outline" size="sm" onClick={cancelExport}>
+                <X /> Cancel
+              </Button>
+            )}
+            {selectedWeblinkAssets.length > 0 && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => requestDownload("weblink-selected")}
+                disabled={exporting}
+              >
+                <ArrowDownToLine /> Download selected ({selectedWeblinkAssets.length})
+              </Button>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              className="download-collection"
+              onClick={() => requestDownload("weblink-all")}
+              disabled={exporting}
+            >
+              <ArrowDownToLine /> Download all ({weblinkAssets.length})
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {weblinkPreviewAsset && (
+        <div
+          className="preview-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Preview ${weblinkPreviewAsset.filename}`}
+          onClick={() => setWeblinkPreviewAsset(null)}
+        >
+          <div className="preview-modal-card" onClick={(event) => event.stopPropagation()}>
+            <div className="preview-modal-head">
+              <div>
+                <div className="eyebrow">{weblinkPreviewAsset.sourceTag}</div>
+                <h2>{weblinkPreviewAsset.filename}</h2>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label="Close media preview"
+                onClick={() => setWeblinkPreviewAsset(null)}
+              >
+                <X />
+              </Button>
+            </div>
+            <div className="preview-media-item">
+              {weblinkPreviewAsset.kind === "video" ? (
+                <video controls preload="metadata" src={weblinkPreviewAsset.url} />
+              ) : (
+                <img src={weblinkPreviewAsset.url} alt={weblinkPreviewAsset.filename} />
+              )}
+              <span>{weblinkPreviewAsset.url}</span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <FolderNameModal
+        open={Boolean(folderPrompt)}
+        defaultFolderName={folderPrompt?.defaultFolderName ?? "studio-export"}
+        description={folderPrompt?.description ?? "Enter a folder name before download starts."}
+        confirmLabel="Start Download"
+        onConfirm={(payload) => void handleConfirmFolderPrompt(payload)}
+        onCancel={() => setFolderPrompt(null)}
+      />
     </AppShell>
   );
 }
