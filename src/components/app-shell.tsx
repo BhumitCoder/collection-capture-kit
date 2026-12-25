@@ -6,6 +6,7 @@ import {
   FolderArchive,
   FolderTree,
   Gem,
+  Globe,
   KeyRound,
   LayoutDashboard,
   LockKeyhole,
@@ -27,7 +28,7 @@ import {
   updateVaultPin,
 } from "@/lib/vault-auth";
 
-export type AppSectionId = "catalog" | "inspect" | "folder-clean" | "rank-studio";
+export type AppSectionId = "catalog" | "non-shopify" | "inspect" | "folder-clean" | "rank-studio";
 
 type AppShellProps = {
   activeSection: AppSectionId;
@@ -115,6 +116,15 @@ export function AppShell({
             >
               <LayoutDashboard aria-hidden="true" />
               <span>Shopify Catalog</span>
+            </Link>
+            <Link
+              to="/non-shopify"
+              className={`saas-nav-item ${activeSection === "non-shopify" ? "is-active" : ""}`}
+              aria-current={activeSection === "non-shopify" ? "page" : undefined}
+              onClick={() => setMobileNavOpen(false)}
+            >
+              <Globe aria-hidden="true" />
+              <span>Non-Shopify Catalog</span>
             </Link>
           </div>
 

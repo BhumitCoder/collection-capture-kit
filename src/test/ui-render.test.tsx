@@ -614,4 +614,63 @@ describe("Studio Vault pages", () => {
       { timeout: 4000 },
     );
   });
+
+  it("renders /non-shopify catalog, loads categories dynamically, and asks folder name before download", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.startsWith("/api/non-shopify?type=collections")) {
+        return new Response(
+          JSON.stringify({
+            engine: "sitemap+html",
+            origin: "https://vibhini.com",
+            siteTitle: "VIBHINI",
+            collections: [
+              {
+                id: "rings",
+                title: "Rings",
+                handle: "rings",
+                url: "https://vibhini.com/rings/",
+                products_count: 1,
+                image: null,
+                source: "sitemap",
+              },
+            ],
+            initialCollectionHandle: "rings",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.startsWith("/api/non-shopify?type=products")) {
+        return new Response(
+          JSON.stringify({
+            products: [
+              {
+                id: "https://vibhini.com/rings/quill/",
+                title: "Quill Emerald Solitaire",
+                handle: "quill-emerald-solitaire",
+                url: "https://vibhini.com/rings/quill/",
+                collectionHandle: "rings",
+                images: [{ src: "https://vibhini.com/media/quill.jpg" }],
+              },
+            ],
+            hasMore: false,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    const router = createRouter({
+      routeTree,
+      history: createMemoryHistory({ initialEntries: ["/non-shopify"] }),
+    });
+    render(<RouterProvider router={router} />);
+
+    expect(await screen.findByText("Quill Emerald Solitaire")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Download category/i }));
+    expect(
+      await screen.findByRole("textbox", { name: /Download folder name/i }),
+    ).toBeInTheDocument();
+  });
 });
