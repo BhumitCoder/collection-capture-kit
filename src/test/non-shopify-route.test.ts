@@ -5,6 +5,7 @@ import {
   createUniversalCollectionsArchive,
   discoverUniversalSite,
   fetchUniversalCollectionProducts,
+  storeVisitRules,
   type UniversalCollection,
   type UniversalProductSummary,
 } from "@/lib/non-shopify-storefront";
@@ -85,6 +86,7 @@ describe("non-Shopify download, from address to ZIP", () => {
   let storeRequests: string[] = [];
   beforeEach(() => {
     storeRequests = connectAppToSampleStores();
+    storeVisitRules.pauseAfterRefusalMs = 0;
   });
   afterEach(() => {
     vi.restoreAllMocks();

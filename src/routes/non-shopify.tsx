@@ -14,6 +14,7 @@ import {
   Globe,
   Image as ImageIcon,
   LoaderCircle,
+  RefreshCw,
   ScanSearch,
   Search,
   ShieldCheck,
@@ -169,8 +170,10 @@ function NonShopifyCatalogPage() {
     detail: UniversalProductDetail | null;
     loading: boolean;
     error: string;
+    waiting?: string;
   } | null>(null);
 
+  const previewAbortRef = useRef<AbortController | null>(null);
   const discoveryAbortRef = useRef<AbortController | null>(null);
   const productsAbortRef = useRef<AbortController | null>(null);
   const exportAbortRef = useRef<AbortController | null>(null);
@@ -464,12 +467,31 @@ function NonShopifyCatalogPage() {
     return () => observer.disconnect();
   }, [activeCollection, hasMore, indexingCollection, loadMore, loadingProducts, productSearch]);
 
+  const closeProductPreview = () => {
+    previewAbortRef.current?.abort();
+    setPreviewProduct(null);
+  };
+
   const openProductPreview = async (summary: UniversalProductSummary) => {
+    previewAbortRef.current?.abort();
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
     setPreviewProduct({ summary, detail: null, loading: true, error: "" });
     try {
-      const detail = await fetchUniversalProductDetail(summary.url);
+      const detail = await fetchUniversalProductDetail(
+        summary.url,
+        controller.signal,
+        (seconds, reason) => {
+          const waiting =
+            reason === "refused"
+              ? `The store refused this page. Trying once more in ${seconds} seconds…`
+              : `This store asks for a pause between pages. Opening in ${seconds} seconds…`;
+          setPreviewProduct({ summary, detail: null, loading: true, error: "", waiting });
+        },
+      );
       setPreviewProduct({ summary, detail, loading: false, error: "" });
     } catch (cause) {
+      if (controller.signal.aborted) return;
       setPreviewProduct({
         summary,
         detail: null,
@@ -755,6 +777,32 @@ function NonShopifyCatalogPage() {
 
   const progressPctValue = progress?.percent ?? 0;
   const progressPercent = `${progressPctValue}%`;
+  const previewNotes: string[] = [];
+  const videoLinkCount = previewProduct?.detail?.videoLinks?.length ?? 0;
+  const leftOutCount = previewProduct?.detail?.leftOutImages?.length ?? 0;
+  if (previewProduct?.detail && previewProduct.detail.images.length === 0) {
+    previewNotes.push("No photo on this page could be matched to this product.");
+  }
+  if (videoLinkCount > 0) {
+    previewNotes.push(
+      `${videoLinkCount} video${videoLinkCount === 1 ? " plays" : "s play"} only on another website, so the download saves the link.`,
+    );
+  }
+  if (leftOutCount > 0) {
+    previewNotes.push(
+      `${leftOutCount} other picture${leftOutCount === 1 ? "" : "s"} on this page left out: menus, banners or other products.`,
+    );
+  }
+  const dockProgress = exporting && (
+    <div className="export-progress" role="status" aria-live="polite">
+      <LoaderCircle className="animate-spin" />
+      <div className="export-progress-copy">
+        <span>{progress?.label ?? "Preparing download…"}</span>
+        <span>{formatProgressDetails(progress)}</span>
+      </div>
+      <span>{progressPercent}</span>
+    </div>
+  );
   const expectedCollectionTotal = activeCollection
     ? Math.max(activeCollection.products_count, products.length)
     : 0;
@@ -1369,7 +1417,7 @@ function NonShopifyCatalogPage() {
           role="dialog"
           aria-modal="true"
           aria-label={`Preview ${previewProduct.summary.title}`}
-          onClick={() => setPreviewProduct(null)}
+          onClick={closeProductPreview}
         >
           <div className="preview-modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="preview-modal-head">
@@ -1411,7 +1459,7 @@ function NonShopifyCatalogPage() {
                   variant="ghost"
                   size="icon"
                   aria-label="Close preview"
-                  onClick={() => setPreviewProduct(null)}
+                  onClick={closeProductPreview}
                 >
                   <X />
                 </Button>
@@ -1421,12 +1469,23 @@ function NonShopifyCatalogPage() {
             {previewProduct.loading ? (
               <div className="product-loading">
                 <LoaderCircle className="animate-spin" />
-                <span>Extracting all high-res images &amp; videos from product page…</span>
+                <span>
+                  {previewProduct.waiting ??
+                    "Extracting all high-res images & videos from product page…"}
+                </span>
               </div>
             ) : previewProduct.error ? (
-              <p className="inspector-error" role="alert">
-                {previewProduct.error}
-              </p>
+              <div className="inspector-error" role="alert">
+                <p>{previewProduct.error}</p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void openProductPreview(previewProduct.summary)}
+                >
+                  <RefreshCw /> Try again
+                </Button>
+              </div>
             ) : previewProduct.detail ? (
               <div className="preview-media-grid">
                 {getUniversalProductAssets(previewProduct.detail, false).map((asset) =>
@@ -1442,6 +1501,11 @@ function NonShopifyCatalogPage() {
                     </div>
                   ),
                 )}
+                {previewNotes.map((note) => (
+                  <p key={note} className="preview-media-note">
+                    {note}
+                  </p>
+                ))}
               </div>
             ) : null}
           </div>
@@ -1457,11 +1521,12 @@ function NonShopifyCatalogPage() {
             <strong>{selectedProductsCount}</strong> item
             {selectedProductsCount === 1 ? "" : "s"} selected
           </div>
-          {bulkSelectionStatus && (
+          {bulkSelectionStatus && !exporting && (
             <span className="bulk-selection-status" role="status">
               {bulkSelectionStatus}
             </span>
           )}
+          {dockProgress}
           <div className="dock-actions">
             <Button
               type="button"
@@ -1525,7 +1590,9 @@ function NonShopifyCatalogPage() {
       {selectedProductsCount === 0 &&
         ((activeCollection && products.length > 0) || selectedCollections.length > 0) && (
           <div className="download-nudge">
-            {isCleanModeActive(cleanOptions) ? (
+            {exporting ? (
+              dockProgress
+            ) : isCleanModeActive(cleanOptions) ? (
               <span>
                 <ShieldCheck aria-hidden="true" />{" "}
                 {(cleanOptions.imageNamePrefix !== undefined

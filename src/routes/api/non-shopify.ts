@@ -14,7 +14,7 @@ import {
   type WpStoreCategoryInput,
 } from "@/lib/non-shopify-storefront";
 import { assertPublicHttpsUrl, fetchPublicResource } from "@/lib/proxy-security";
-import { describeStoreRefusal, parseRobotsTxt } from "@/lib/store-access";
+import { describeStoreRefusal, parseRobotsTxt, type StoreRefusal } from "@/lib/store-access";
 
 const MAX_TEXT_CHARS = 2_500_000;
 const MAX_CHILD_SITEMAPS = 6;
@@ -26,7 +26,7 @@ type FetchedText = {
   url: string;
   text: string;
   /** Set when the store turned the app away, in words a person can use. */
-  refusal: string | null;
+  refusal: StoreRefusal | null;
 };
 
 /** People often paste http:// addresses. Every request still goes out over HTTPS only. */
@@ -70,9 +70,9 @@ function storeErrorResponse(page: FetchedText, fallback: string): Response {
   return Response.json(
     {
       error:
-        page.refusal ??
+        page.refusal?.message ??
         (unreachable ? "Could not reach this website. Check the address and try again." : fallback),
-      ...(page.refusal ? { refused: true } : {}),
+      ...(page.refusal ? { refused: true, canRetry: page.refusal.canRetry } : {}),
     },
     { status },
   );

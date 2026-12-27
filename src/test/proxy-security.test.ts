@@ -165,10 +165,10 @@ describe("store access rules", () => {
     const shop = `<title>Rings</title>${"<p>Oval ring</p>".repeat(3000)}<script src="https://ct.captcha-delivery.com/c.js"></script>`;
     expect(describeStoreRefusal({ status: 200, html: shop })).toBeNull();
     expect(describeStoreRefusal({ status: 404, html: "" })).toBeNull();
-    expect(describeStoreRefusal({ status: 429, html: "" })).toMatch(/Wait a few minutes/);
-    expect(describeStoreRefusal({ status: 401, html: "" })).toMatch(/needs a login/);
-    expect(describeStoreRefusal({ status: 503, html: "<title>Just a moment...</title>" })).toMatch(
-      /automatic visitors/,
-    );
+    expect(describeStoreRefusal({ status: 429, html: "" })?.message).toMatch(/Wait a few minutes/);
+    expect(describeStoreRefusal({ status: 401, html: "" })?.message).toMatch(/needs a login/);
+    expect(
+      describeStoreRefusal({ status: 503, html: "<title>Just a moment...</title>" })?.message,
+    ).toMatch(/automatic visitors/);
   });
 });

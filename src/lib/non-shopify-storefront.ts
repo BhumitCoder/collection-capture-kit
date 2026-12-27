@@ -33,6 +33,14 @@ import {
   type ProductSeoRecord,
 } from "@/lib/seo-kit";
 import {
+  fileNameHasCode,
+  productFileCodes,
+  readArticleCode,
+  readProductPageMedia,
+  textHasCode,
+  wordOverlap,
+} from "@/lib/product-page-media";
+import {
   createCurrentZipDate,
   extensionFor,
   fetchMediaBytes,
@@ -94,6 +102,8 @@ export type UniversalProductDetail = {
   videos: Array<{ url: string; poster?: string; label: string }>;
   /** Videos that only play inside Vimeo, YouTube or a stream, so there is no file to save. */
   videoLinks?: string[] | undefined;
+  /** Other pictures on the page (menus, banners, other products) that were not saved. */
+  leftOutImages?: string[] | undefined;
 };
 
 export type UniversalDiscoveryPayload = {
@@ -1321,6 +1331,107 @@ function readMetaContents(html: string, name: string): string[] {
   return found;
 }
 
+/** An address of a photo or video file inside a script or an attribute. */
+const MEDIA_ADDRESS_PATTERN =
+  /(?:https?:)?\/\/[^\s"'<>\\,;(){}[\]|]+?\.(?:jpe?g|png|webp|avif|mp4|webm|mov|m4v)(?:\?[^\s"'<>\\,;(){}[\]|]*)?(?=[\s"'<>\\,;(){}[\]|]|$)/gi;
+const MAX_LEFT_OUT_IMAGES = 40;
+
+type ProductPhoto = {
+  url: string;
+  alt: string;
+  /** Description the store wrote for this photo. */
+  label: string;
+  from: "schema" | "gallery" | "page" | "script" | "elsewhere";
+  titleDistance?: number;
+  sharesOnlyPage?: boolean;
+  /** Place in reading order, for photos that are on the page itself. */
+  order?: number;
+};
+
+/**
+ * Keeps the photos that clearly belong to the product. A page also shows banners, menu pictures and
+ * other products, and one missing photo is better than a folder with another product's photos in it.
+ */
+function pickOwnPhotos(
+  photos: ProductPhoto[],
+  product: { title: string; codes: string[] },
+): { own: ProductPhoto[]; leftOut: ProductPhoto[] } {
+  const isNamedAfterProduct = (photo: ProductPhoto) => fileNameHasCode(photo.url, product.codes);
+  const isLabelled = (photo: ProductPhoto) => wordOverlap(photo.label, product.title) >= 0.75;
+  const onPage = photos.filter((photo) => photo.from === "page" || photo.from === "gallery");
+
+  const own = new Set<ProductPhoto>();
+  for (const photo of photos) {
+    if (photo.from === "schema" || photo.from === "gallery") own.add(photo);
+    else if (photo.from === "page" && (isNamedAfterProduct(photo) || isLabelled(photo))) {
+      own.add(photo);
+    } else if (photo.from === "script" && isNamedAfterProduct(photo)) own.add(photo);
+  }
+
+  // The block that also holds the title is the product's block, even when it has no telling name.
+  const nearest = Math.min(...onPage.map((photo) => photo.titleDistance ?? Infinity));
+  const hasClearPhotos = Array.from(own).some((photo) => photo.from !== "schema");
+  for (const photo of onPage) {
+    if (photo.titleDistance === nearest && (!photo.sharesOnlyPage || !hasClearPhotos)) {
+      own.add(photo);
+    }
+  }
+
+  // When the store names files after its products, a file with another product's code is not ours.
+  const namedCount = Array.from(own).filter(isNamedAfterProduct).length;
+  if (namedCount > 0) {
+    for (const photo of own) {
+      if (!isNamedAfterProduct(photo) && readArticleCode(photo.url)) own.delete(photo);
+    }
+  }
+  // Scripts can list every colour. The colour on the page is the one being saved.
+  const fullCode = product.codes.find((code) =>
+    product.codes.some((base) => base !== code && code.startsWith(base)),
+  );
+  const hasFullCode = Array.from(own).some(
+    (photo) => fullCode && fileNameHasCode(photo.url, [fullCode]),
+  );
+  if (fullCode && hasFullCode) {
+    for (const photo of own) {
+      if (photo.from === "script" && !fileNameHasCode(photo.url, [fullCode])) own.delete(photo);
+    }
+  }
+
+  return {
+    own: photos.filter((photo) => own.has(photo)),
+    leftOut: photos.filter((photo) => !own.has(photo)),
+  };
+}
+
+/** Size words that stores put in a folder name, such as /thumb/ring-1.jpg and /large/ring-1.jpg. */
+const SMALL_COPY_FOLDER =
+  /\/(?:thumbs?|thumbnails?|small|tiny|mini|medium|icon|preview|listing)\//i;
+const LARGE_COPY_FOLDER = /\/(?:large|big|full|zoom|original|originals|master|xl|hires|hi-res)\//i;
+
+/** One copy of each photo, at the largest size the page offers. */
+function dropRepeatedPhotos(photos: ProductPhoto[]): ProductPhoto[] {
+  const kept: Array<{ photo: ProductPhoto; stem: string; file: string | null; size: number }> = [];
+  for (const photo of photos) {
+    const { stem, widthHint } = canonicalImageVariantStem(photo.url);
+    const fileName = stem.split("?")[0]?.split("/").pop() ?? "";
+    // "1.jpg" repeats across products, so only a telling name can prove that two are the same.
+    const file = fileName.length >= 8 && /\d/.test(fileName) ? fileName : null;
+    const isFullSize = widthHint === FULL_SIZE_WIDTH_HINT;
+    const size = SMALL_COPY_FOLDER.test(photo.url)
+      ? Math.min(300, widthHint)
+      : widthHint + (isFullSize && LARGE_COPY_FOLDER.test(photo.url) ? 1 : 0);
+    const same = kept.find(
+      (entry) => entry.stem === stem || (file !== null && entry.file === file),
+    );
+    if (!same) kept.push({ photo, stem, file, size });
+    else if (size > same.size) {
+      same.photo = { ...photo, alt: same.photo.alt || photo.alt };
+      same.size = size;
+    }
+  }
+  return kept.map(({ photo }) => photo);
+}
+
 export function extractProductDetailFromHtml(input: {
   html: string;
   productUrl: string;
@@ -1332,18 +1443,24 @@ export function extractProductDetailFromHtml(input: {
 
   const jsonLdNodes = extractJsonLdObjects(input.html);
   const productNodes = jsonLdNodes.filter(isProductNode);
+  const h1Match = input.html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+  const h1Text = h1Match?.[1] ? stripTags(h1Match[1]) : "";
+  // A page can also describe the products it recommends.
   const productNode =
     productNodes.find((node) => {
       const url = typeof node["url"] === "string" ? resolveHttpsUrl(node["url"], baseUrl) : null;
       return url !== null && productKey(url) === productKey(input.productUrl);
-    }) ?? productNodes[0];
+    }) ??
+    productNodes.find(
+      (node) => typeof node["name"] === "string" && wordOverlap(h1Text, node["name"]) >= 0.75,
+    ) ??
+    productNodes[0];
 
-  const h1Match = input.html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
   const titleTagMatch = input.html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
 
   const title =
     (typeof productNode?.["name"] === "string" && decodeHtml(productNode["name"]).trim()) ||
-    (h1Match?.[1] && stripTags(h1Match[1])) ||
+    h1Text ||
     readMetaContents(input.html, "og:title")[0] ||
     (titleTagMatch?.[1] && decodeHtml(titleTagMatch[1]).split("|")[0]?.trim()) ||
     titleFromSlug(rawSlug);
@@ -1381,37 +1498,38 @@ export function extractProductDetailFromHtml(input: {
       ? `${currency ? `${currency} ` : ""}${(priceCents / 100).toFixed(2)}`
       : undefined;
 
-  // Deduplicate high-resolution images by stem, keeping max width resolution!
-  const bestImagesByStem = new Map<
-    string,
-    { url: string; alt?: string; widthHint: number; order: number }
-  >();
-  let imageOrder = 0;
-
-  const registerImage = (rawCand: string, altText?: string) => {
+  // Every photo is first noted with the reason to believe it is this product's own, then judged.
+  const codes = productFileCodes({
+    pathSegments: pageUrl.pathname.split("/").map(stripPageExtension),
+    ids: [
+      ...["sku", "mpn", "productID", "productGroupID"]
+        .map((key) => productNode?.[key])
+        .filter((value): value is string => typeof value === "string"),
+      ...Array.from(pageUrl.searchParams)
+        .filter(([key]) => PRODUCT_ID_PARAM.test(key))
+        .map(([, value]) => value),
+    ],
+  });
+  const photos: ProductPhoto[] = [];
+  const notePhoto = (
+    rawCand: string,
+    note: Omit<ProductPhoto, "url" | "alt" | "label">,
+    altText?: string,
+  ) => {
     const absolute = resolveHttpsUrl(rawCand, baseUrl);
     const resolved = absolute ? unwrapResizedImage(absolute) : null;
     if (
       !resolved ||
       VIDEO_EXT_PATTERN.test(resolved) ||
-      NON_MEDIA_PATH_PATTERN.test(new URL(resolved).pathname)
+      NON_MEDIA_PATH_PATTERN.test(new URL(resolved).pathname) ||
+      UI_JUNK_IMAGE_PATTERN.test(resolved)
     ) {
       return;
     }
-    if (UI_JUNK_IMAGE_PATTERN.test(resolved)) return;
     // Skip review avatars or blog thumbnails when clearly outside product media
-    if (/\/(?:reviews|avatars|icons)\//i.test(resolved) && !/product/i.test(resolved)) return;
-
-    const { stem, widthHint } = canonicalImageVariantStem(resolved);
-    const existing = bestImagesByStem.get(stem);
-    if (!existing || widthHint > existing.widthHint) {
-      bestImagesByStem.set(stem, {
-        url: resolved,
-        alt: altText?.trim() || title,
-        widthHint,
-        order: existing?.order ?? (imageOrder += 1),
-      });
-    }
+    if (/\/(?:reviews|avatars|icons?)\//i.test(resolved) && !/product/i.test(resolved)) return;
+    const label = altText?.trim() ?? "";
+    photos.push({ url: resolved, alt: label || title, label, ...note });
   };
 
   // Deduplicate videos. A video that only plays inside Vimeo or YouTube is kept as a link.
@@ -1436,24 +1554,7 @@ export function extractProductDetailFromHtml(input: {
     }
   };
 
-  // Photos inside links to other pages belong to those pages (related products, menus, banners).
-  // A link to a photo file is the store's own "open full size" link, so the full photo is used.
-  const chromeFree = input.html.replace(/<(nav|header|footer)\b[\s\S]*?<\/\1>/gi, " ");
-  const ownContent = chromeFree.replace(
-    /<a\b([^>]*)>([\s\S]*?)<\/a>/gi,
-    (whole: string, attrs: string, inner: string) => {
-      if (!/<img\b/i.test(inner)) return whole;
-      const href = readAttr(attrs, "href");
-      const resolved = href ? resolveHttpsUrl(href, baseUrl) : null;
-      if (!resolved || productKey(resolved) === productKey(input.productUrl)) return whole;
-      if (IMAGE_EXT_PATTERN.test(resolved)) {
-        return `<img data-zoom-image="${resolved.replace(/&/g, "&amp;")}">`;
-      }
-      return " ";
-    },
-  );
-
-  // A. Extract JSON-LD images & variants & VideoObject
+  // A. Photos and videos named in the store's structured product data
   const scanSchemaNode = (node: unknown) => {
     if (!node) return;
     if (Array.isArray(node)) {
@@ -1462,7 +1563,10 @@ export function extractProductDetailFromHtml(input: {
     }
     if (typeof node === "object") {
       const rec = node as Record<string, unknown>;
-      for (const image of schemaImageUrls(rec["image"])) registerImage(image, title);
+      const isVideo = schemaTypes(rec).includes("videoobject");
+      if (!isVideo) {
+        for (const image of schemaImageUrls(rec["image"])) notePhoto(image, { from: "schema" });
+      }
       const contentUrl = rec["contentUrl"];
       const embedUrl = rec["embedUrl"];
       if (typeof contentUrl === "string" && VIDEO_EXT_PATTERN.test(contentUrl)) {
@@ -1474,76 +1578,113 @@ export function extractProductDetailFromHtml(input: {
       if (rec["video"]) scanSchemaNode(rec["video"]);
     }
   };
-  if (productNode) {
-    scanSchemaNode(productNode);
-    scanSchemaNode(jsonLdNodes.filter((node) => schemaTypes(node).includes("videoobject")));
-  } else {
-    scanSchemaNode(jsonLdNodes);
-  }
+  if (productNode) scanSchemaNode(productNode);
+  scanSchemaNode(jsonLdNodes.filter((node) => schemaTypes(node).includes("videoobject")));
 
   // B. Magento keeps its gallery in a script instead of in <img> tags
   if (/mage\/gallery/i.test(input.html)) {
     for (const m of input.html.matchAll(/"full"\s*:\s*("(?:[^"\\]|\\.)+")/g)) {
       try {
-        registerImage(JSON.parse(m[1] ?? '""') as string, title);
+        notePhoto(JSON.parse(m[1] ?? '""') as string, { from: "gallery" });
       } catch {
         // Skip an address the store wrote incorrectly.
       }
     }
   }
 
-  // C. Extract HTML <video> & <source> tags
-  for (const m of ownContent.matchAll(/<video\b[^>]*>/gi)) {
-    const src = readAttr(m[0], "src") ?? readAttr(m[0], "data-src");
-    if (src) registerVideo(src, readAttr(m[0], "poster") ?? undefined);
-  }
-  for (const m of ownContent.matchAll(/<source\b[^>]*>/gi)) {
-    const tag = m[0];
-    const typeAttr = (readAttr(tag, "type") ?? "").toLowerCase();
-    const src = readAttr(tag, "src") ?? readAttr(tag, "data-src");
-    const srcset = readAttr(tag, "data-srcset") ?? readAttr(tag, "srcset");
-    if (src && (typeAttr.startsWith("video/") || VIDEO_EXT_PATTERN.test(src))) {
-      registerVideo(src);
-    } else if (srcset) {
-      const best = pickBestSrcsetCandidate(srcset);
-      if (best) registerImage(best, title);
+  // C. Photos and videos placed on the page itself
+  const page = readProductPageMedia(input.html, title);
+  const looseVideos: Array<{ url: string; poster?: string | undefined; order: number }> = [];
+  for (const [order, tag] of page.tags.entries()) {
+    // A link to a photo file is the store's own "open full size" link, so the full photo is used.
+    // A photo inside a link to another page belongs to that page.
+    const linked = tag.linkHref ? resolveHttpsUrl(decodeHtml(tag.linkHref), baseUrl) : null;
+    const opensPhoto = linked !== null && IMAGE_EXT_PATTERN.test(linked);
+    const leadsAway =
+      linked !== null && !opensPhoto && productKey(linked) !== productKey(input.productUrl);
+    const outside = tag.outsideProduct || leadsAway;
+    const place: ProductPhoto["from"] = outside ? "elsewhere" : tag.inGallery ? "gallery" : "page";
+    const note = {
+      from: place,
+      titleDistance: tag.titleDistance,
+      sharesOnlyPage: tag.sharesOnlyPage,
+      order,
+    };
+    const noteVideo = (raw: string, poster?: string) => {
+      const resolved = resolveHttpsUrl(raw, baseUrl);
+      if (!resolved) return;
+      const isOwn =
+        !outside && (tag.inGallery || !tag.sharesOnlyPage || fileNameHasCode(resolved, codes));
+      if (isOwn) registerVideo(raw, poster);
+      else if (!outside) looseVideos.push({ url: raw, poster, order });
+    };
+
+    if (tag.tag === "img") {
+      const width = Number.parseInt(readAttr(tag.html, "width") ?? "", 10);
+      const height = Number.parseInt(readAttr(tag.html, "height") ?? "", 10);
+      if ((width > 0 && width < 48) || (height > 0 && height < 48)) continue;
+      const best = opensPhoto ? linked : readBestImageUrl(tag.html, baseUrl);
+      if (best) notePhoto(best, note, decodeHtml(readAttr(tag.html, "alt") ?? ""));
+    } else if (tag.tag === "video") {
+      const src = readAttr(tag.html, "src") ?? readAttr(tag.html, "data-src");
+      if (src) noteVideo(src, readAttr(tag.html, "poster") ?? undefined);
+    } else if (tag.tag === "source") {
+      const type = (readAttr(tag.html, "type") ?? "").toLowerCase();
+      const src = readAttr(tag.html, "src") ?? readAttr(tag.html, "data-src");
+      const srcset = readAttr(tag.html, "data-srcset") ?? readAttr(tag.html, "srcset");
+      if (src && (type.startsWith("video/") || VIDEO_EXT_PATTERN.test(src))) {
+        noteVideo(src);
+      } else if (srcset) {
+        const best = pickBestSrcsetCandidate(srcset);
+        if (best) notePhoto(best, note);
+      }
+    } else {
+      // Galleries often keep their addresses in an attribute until a script needs them.
+      const attrs = decodeHtml(tag.attrs).replace(/\\\//g, "/");
+      for (const m of attrs.matchAll(MEDIA_ADDRESS_PATTERN)) {
+        if (VIDEO_EXT_PATTERN.test(m[0])) noteVideo(m[0]);
+        else if (tag.tag !== "a" || opensPhoto) notePhoto(m[0], note);
+      }
+      for (const m of attrs.matchAll(VIDEO_PLAYER_PATTERN)) noteVideo(m[0]);
     }
   }
-  for (const m of ownContent.matchAll(/\sdata-video(?:-src|-url)?\s*=\s*["']([^"']+)["']/gi)) {
-    if (m[1] && /[/.]/.test(m[1])) registerVideo(m[1]);
-  }
 
-  // D. Extract gallery <img> elements, at the largest size each one offers
-  const scanImages = (html: string) => {
-    for (const m of html.matchAll(/<img\b[^>]*>/gi)) {
-      const tag = m[0];
-      const wAttr = Number.parseInt(readAttr(tag, "width") ?? "", 10);
-      const hAttr = Number.parseInt(readAttr(tag, "height") ?? "", 10);
-      if ((wAttr > 0 && wAttr < 48) || (hAttr > 0 && hAttr < 48)) continue;
-      const best = readBestImageUrl(tag, baseUrl);
-      if (best) registerImage(best, decodeHtml(readAttr(tag, "alt") ?? "").trim() || title);
+  // D. Addresses inside the page's scripts count only when the file is named after this product
+  for (const script of page.scripts) {
+    const text = decodeHtml(script.replace(/\\u002f/gi, "/").replace(/\\\//g, "/"));
+    for (const m of text.matchAll(MEDIA_ADDRESS_PATTERN)) {
+      if (!VIDEO_EXT_PATTERN.test(m[0])) notePhoto(m[0], { from: "script" });
+      else if (fileNameHasCode(m[0], codes)) registerVideo(m[0]);
     }
-  };
-  scanImages(ownContent);
-
-  // E. Page-level hints, only used when the page itself showed nothing
-  if (bestImagesByStem.size === 0) {
-    for (const url of readMetaContents(input.html, "og:image")) registerImage(url, title);
+    if (textHasCode(text, codes)) {
+      for (const m of text.matchAll(VIDEO_PLAYER_PATTERN)) registerVideo(m[0]);
+    }
   }
-  if (bestImagesByStem.size === 0) scanImages(chromeFree);
+
   for (const url of [
     ...readMetaContents(input.html, "og:video"),
     ...readMetaContents(input.html, "og:video:secure_url"),
   ]) {
     registerVideo(url);
   }
-  const plainText = decodeHtml(chromeFree.replace(/\\\//g, "/"));
-  if (videosByKey.size === 0) {
-    for (const m of plainText.matchAll(/https?:\/\/[^\s"'<>\\]+?\.mp4(?:\?[^\s"'<>\\]*)?/gi)) {
-      registerVideo(m[0]);
+  const { own, leftOut } = pickOwnPhotos(photos, { title, codes });
+  // An unnamed video counts when it sits among the product's photos, or is the only video there is.
+  const places = own.flatMap(({ order }) => (order === undefined ? [] : [order]));
+  const isOnlyVideo =
+    videosByKey.size === 0 &&
+    videoLinks.size === 0 &&
+    new Set(looseVideos.map(({ url }) => url)).size === 1;
+  for (const { url, poster, order } of looseVideos) {
+    if (isOnlyVideo || (order > Math.min(...places) && order < Math.max(...places))) {
+      registerVideo(url, poster);
     }
   }
-  for (const m of plainText.matchAll(VIDEO_PLAYER_PATTERN)) registerVideo(m[0]);
+  if (own.length === 0) {
+    for (const url of readMetaContents(input.html, "og:image")) {
+      const resolved = resolveHttpsUrl(url, baseUrl);
+      if (resolved) own.push({ url: resolved, alt: title, label: "", from: "schema" });
+    }
+  }
 
   // Derive breadcrumb productType when available
   const crumbNode = jsonLdNodes.find((node) => schemaTypes(node).includes("breadcrumblist"));
@@ -1556,9 +1697,12 @@ export function extractProductDetailFromHtml(input: {
     }
   }
 
-  const images = Array.from(bestImagesByStem.values())
-    .sort((a, b) => a.order - b.order)
-    .map(({ url, alt }) => ({ url, ...(alt ? { alt } : {}) }));
+  const images = dropRepeatedPhotos(own).map(({ url, alt }) => ({ url, ...(alt ? { alt } : {}) }));
+  const ownKeys = new Set(own.map(({ url }) => canonicalImageVariantStem(url).stem));
+  const leftOutImages = dropRepeatedPhotos(leftOut)
+    .map(({ url }) => url)
+    .filter((url) => !ownKeys.has(canonicalImageVariantStem(url).stem))
+    .slice(0, MAX_LEFT_OUT_IMAGES);
 
   return {
     id: productKey(input.productUrl),
@@ -1574,6 +1718,7 @@ export function extractProductDetailFromHtml(input: {
     images,
     videos: Array.from(videosByKey.values()),
     ...(videoLinks.size > 0 ? { videoLinks: Array.from(videoLinks) } : {}),
+    ...(leftOutImages.length > 0 ? { leftOutImages } : {}),
   };
 }
 
@@ -1633,19 +1778,25 @@ export function getUniversalProductAssets(
 /** An error answered by /api/non-shopify. `refused` means the store turned the app away. */
 class UniversalStoreError extends Error {
   readonly refused: boolean;
-  constructor(message: string, refused: boolean) {
+  readonly canRetry: boolean;
+  constructor(message: string, refused: boolean, canRetry = false) {
     super(message);
     this.name = "UniversalStoreError";
     this.refused = refused;
+    this.canRetry = canRetry;
   }
 }
 
 async function readStoreError(response: Response, fallback: string): Promise<UniversalStoreError> {
   try {
-    const payload = (await response.json()) as { error?: unknown; refused?: unknown };
+    const payload = (await response.json()) as {
+      error?: unknown;
+      refused?: unknown;
+      canRetry?: unknown;
+    };
     const message =
       typeof payload.error === "string" && payload.error.trim() ? payload.error : fallback;
-    return new UniversalStoreError(message, payload.refused === true);
+    return new UniversalStoreError(message, payload.refused === true, payload.canRetry === true);
   } catch {
     return new UniversalStoreError(fallback, false);
   }
@@ -1654,14 +1805,28 @@ async function readStoreError(response: Response, fallback: string): Promise<Uni
 const crawlDelayByOrigin = new Map<string, number>();
 const nextVisitByOrigin = new Map<string, number>();
 
-/** Waits for the pause that the store's robots.txt asks for between two page visits. */
-async function waitForStoreTurn(origin: string, signal?: AbortSignal): Promise<void> {
+/** How long to leave a store alone after it refuses a page, before asking once more. */
+export const storeVisitRules = { pauseAfterRefusalMs: 15_000 };
+
+/** Notes a page visit, so the next one leaves the pause that the store asks for. */
+function markStoreVisit(origin: string): void {
   const delayMs = (crawlDelayByOrigin.get(origin) ?? 0) * 1000;
   if (delayMs === 0) return;
+  nextVisitByOrigin.set(origin, Math.max(nextVisitByOrigin.get(origin) ?? 0, Date.now() + delayMs));
+}
+
+/** Waits for the pause that the store's robots.txt asks for between two page visits. */
+async function waitForStoreTurn(
+  origin: string,
+  signal?: AbortSignal,
+  onWait?: (seconds: number) => void,
+): Promise<void> {
+  const delayMs = (crawlDelayByOrigin.get(origin) ?? 0) * 1000;
   const now = Date.now();
   const turn = Math.max(now, nextVisitByOrigin.get(origin) ?? 0);
-  nextVisitByOrigin.set(origin, turn + delayMs);
+  if (delayMs > 0) nextVisitByOrigin.set(origin, turn + delayMs);
   if (turn === now) return;
+  onWait?.(Math.ceil((turn - now) / 1000));
   await new Promise<void>((resolve, reject) => {
     const onAbort = () => {
       clearTimeout(timer);
@@ -1700,6 +1865,7 @@ export async function discoverUniversalSite(
   }
   const discovery = (await response.json()) as UniversalDiscoveryPayload;
   crawlDelayByOrigin.set(discovery.origin, discovery.crawlDelaySeconds ?? 0);
+  markStoreVisit(discovery.origin);
   return discovery;
 }
 
@@ -1722,6 +1888,8 @@ export async function fetchUniversalCollectionProducts(
   // "All Products" comes from the store's sitemap, so its later pages visit nothing.
   if (page > 1 && collection.handle !== ALL_PRODUCTS_HANDLE) {
     await waitForStoreTurn(siteOrigin, signal);
+  } else if (page === 1) {
+    markStoreVisit(siteOrigin);
   }
   const response = await fetch(`/api/non-shopify?${query.toString()}`, {
     headers: { Accept: "application/json" },
@@ -1735,7 +1903,37 @@ export async function fetchUniversalCollectionProducts(
   return result;
 }
 
+/** Reads one product page, at the store's own pace. A refused page is asked for once more. */
 export async function fetchUniversalProductDetail(
+  productUrl: string,
+  signal?: AbortSignal,
+  onWait?: (seconds: number, reason: "pace" | "refused") => void,
+): Promise<UniversalProductDetail> {
+  const recent = readRecentDetail(productUrl);
+  if (recent) return recent;
+  const { origin } = new URL(productUrl);
+  await waitForStoreTurn(origin, signal, (seconds) => onWait?.(seconds, "pace"));
+  try {
+    return await requestProductDetail(productUrl, signal);
+  } catch (cause) {
+    if (!(cause instanceof UniversalStoreError && cause.canRetry)) throw cause;
+    const again = Date.now() + storeVisitRules.pauseAfterRefusalMs;
+    nextVisitByOrigin.set(origin, Math.max(nextVisitByOrigin.get(origin) ?? 0, again));
+    await waitForStoreTurn(origin, signal, (seconds) => onWait?.(seconds, "refused"));
+    return requestProductDetail(productUrl, signal);
+  }
+}
+
+/** Pages read in the last minutes, so a preview followed by a download visits the store once. */
+const recentDetails = new Map<string, { detail: UniversalProductDetail; readAt: number }>();
+const RECENT_DETAIL_MS = 10 * 60_000;
+
+function readRecentDetail(productUrl: string): UniversalProductDetail | null {
+  const recent = recentDetails.get(productUrl);
+  return recent && Date.now() - recent.readAt < RECENT_DETAIL_MS ? recent.detail : null;
+}
+
+async function requestProductDetail(
   productUrl: string,
   signal?: AbortSignal,
 ): Promise<UniversalProductDetail> {
@@ -1753,7 +1951,9 @@ export async function fetchUniversalProductDetail(
       `Could not inspect product page (HTTP ${response.status}).`,
     );
   }
-  return (await response.json()) as UniversalProductDetail;
+  const detail = (await response.json()) as UniversalProductDetail;
+  recentDetails.set(productUrl, { detail, readAt: Date.now() });
+  return detail;
 }
 
 const MAX_REFUSALS_IN_A_ROW = 3;
@@ -1800,6 +2000,18 @@ async function runWithConcurrency<T>(
   await Promise.all(workers);
 }
 
+/** Reading pages is quick on most stores, but takes most of the time where a store asks for pauses. */
+function archivePercentDone(progress: ExportProgress, readsSlowly: boolean): number {
+  const readingShare = readsSlowly ? 70 : 25;
+  const ratio = (done: number, total: number) => (total > 0 ? Math.min(1, done / total) : 0);
+  if (progress.phase === "archive") return 95 + Math.round((progress.archivePercent ?? 0) / 20);
+  if (progress.phase === "media") {
+    const files = (progress.filesDownloaded ?? 0) + (progress.filesSkipped ?? 0);
+    return readingShare + Math.round((95 - readingShare) * ratio(files, progress.filesTotal ?? 0));
+  }
+  return Math.round(readingShare * ratio(progress.product, progress.productCount));
+}
+
 export async function createUniversalProductsArchive(
   siteOrigin: string,
   collection: UniversalCollection,
@@ -1808,7 +2020,12 @@ export async function createUniversalProductsArchive(
   signal?: AbortSignal,
   cleanOptions?: Partial<ArchiveCleanOptions>,
 ): Promise<{ blob: Blob; result: ExportResult }> {
-  const onProgress = (update: ExportProgress) => onProgressRaw(withComputedProgress(update));
+  const crawlDelaySeconds = crawlDelayByOrigin.get(siteOrigin) ?? 0;
+  const onProgress = (update: ExportProgress) =>
+    onProgressRaw({
+      ...withComputedProgress(update),
+      percent: archivePercentDone(update, crawlDelaySeconds > 0),
+    });
   const filenameMode = resolveFilenameMode(cleanOptions);
   const brandName = normalizeBrandName(cleanOptions?.brandName ?? "");
   const brandDomain = normalizeBrandDomain(cleanOptions?.brandDomain ?? "");
@@ -1878,11 +2095,25 @@ export async function createUniversalProductsArchive(
   let checked = 0;
   let refusalsInARow = 0;
   let refusalMessage = "";
-  const crawlDelaySeconds = crawlDelayByOrigin.get(siteOrigin) ?? 0;
   const readingLabel =
     crawlDelaySeconds > 0
       ? `Reading product pages (this store asks for ${crawlDelaySeconds} seconds between pages)…`
       : "Reading product pages…";
+
+  const reportReading = (label: string) =>
+    onProgress({
+      product: checked,
+      productCount: uniqueProducts.length,
+      asset: 0,
+      assetCount: 0,
+      label,
+      phase: "details",
+      filesDownloaded: 0,
+      filesTotal: 0,
+      filesSkipped: detailErrors.filter(Boolean).length,
+      bytesDownloaded: 0,
+    });
+  reportReading(readingLabel);
 
   await runWithConcurrency(
     uniqueProducts,
@@ -1890,11 +2121,14 @@ export async function createUniversalProductsArchive(
     async (summary, idx) => {
       try {
         // A store that keeps saying no is left alone instead of being asked for every product.
-        if (refusalsInARow >= MAX_REFUSALS_IN_A_ROW) {
+        if (refusalsInARow >= MAX_REFUSALS_IN_A_ROW && !readRecentDetail(summary.url)) {
           throw new UniversalStoreError(refusalMessage, true);
         }
-        await waitForStoreTurn(siteOrigin, signal);
-        const detail = await fetchUniversalProductDetail(summary.url, signal);
+        const detail = await fetchUniversalProductDetail(summary.url, signal, (seconds, reason) => {
+          if (reason === "refused") {
+            reportReading(`The store refused a page. Trying it once more in ${seconds} seconds…`);
+          }
+        });
         refusalsInARow = 0;
         // The WooCommerce API gives the exact gallery, so nothing else on the page slips in.
         details[idx] =
@@ -1921,18 +2155,7 @@ export async function createUniversalProductsArchive(
         }
       } finally {
         checked += 1;
-        onProgress({
-          product: checked,
-          productCount: uniqueProducts.length,
-          asset: 0,
-          assetCount: 0,
-          label: readingLabel,
-          phase: "details",
-          filesDownloaded: 0,
-          filesTotal: 0,
-          filesSkipped: detailErrors.filter(Boolean).length,
-          bytesDownloaded: 0,
-        });
+        reportReading(readingLabel);
       }
     },
     signal,
@@ -2443,7 +2666,6 @@ export async function createUniversalCollectionsArchive(
     );
   }
 
-  const onProgress = (update: ExportProgress) => onProgressRaw(withComputedProgress(update));
   const { default: JSZip } = await import("jszip");
   const combinedZip = new JSZip();
   const customRoot = cleanOptions?.customFolderName?.trim()
@@ -2474,7 +2696,7 @@ export async function createUniversalCollectionsArchive(
       selection.products,
       (u) => {
         localBytes = Math.max(localBytes, u.bytesDownloaded ?? 0);
-        onProgress({
+        const update: ExportProgress = {
           product: Math.min(totalProducts, doneProducts + u.product),
           productCount: totalProducts,
           asset: u.asset,
@@ -2482,9 +2704,14 @@ export async function createUniversalCollectionsArchive(
           label: `${selection.collection.title} · ${u.label}`,
           ...(u.phase ? { phase: u.phase } : {}),
           filesDownloaded: doneFiles + (u.filesDownloaded ?? 0),
-          ...(u.filesTotal !== undefined ? { filesTotal: u.filesTotal } : {}),
+          ...(u.filesTotal ? { filesTotal: doneFiles + skippedFiles + u.filesTotal } : {}),
           filesSkipped: skippedFiles + (u.filesSkipped ?? 0),
           bytesDownloaded: bytesDownloaded + localBytes,
+        };
+        const productsDone = doneProducts + ((u.percent ?? 0) / 100) * selection.products.length;
+        onProgressRaw({
+          ...withComputedProgress(update),
+          percent: Math.min(99, Math.round((productsDone / totalProducts) * 100)),
         });
       },
       signal,

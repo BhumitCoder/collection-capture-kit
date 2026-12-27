@@ -50,23 +50,45 @@ const BOT_CHECK_MARKUP =
 /** Real shop pages can mention these services too, so only a nearly empty page counts. */
 const BOT_CHECK_MAX_CHARS = 30_000;
 
+export type StoreRefusal = {
+  message: string;
+  /** The store may answer a later visit. A bot check or a login page will not change by waiting. */
+  canRetry: boolean;
+};
+
 export function describeStoreRefusal(page: {
   status: number;
   html: string;
   mitigated?: string | null;
-}): string | null {
+}): StoreRefusal | null {
   if (page.status === 429) {
-    return "This store limits how often it can be visited. Wait a few minutes, then try again.";
+    return {
+      message: "This store limits how often it can be visited. Wait a few minutes, then try again.",
+      canRetry: true,
+    };
   }
   if (page.status === 401) {
-    return "This store page needs a login, so the app can't read it.";
+    return {
+      message: "This store page needs a login, so the app can't read it.",
+      canRetry: false,
+    };
   }
   const isBotCheck =
     page.mitigated === "challenge" ||
     BOT_CHECK_TITLE.test(page.html) ||
     (page.html.length < BOT_CHECK_MAX_CHARS && BOT_CHECK_MARKUP.test(page.html));
-  if (isBotCheck || page.status === 403) {
-    return "This store doesn't let automatic visitors in, so the app can't download from it.";
+  if (isBotCheck) {
+    return {
+      message: "This store doesn't let automatic visitors in, so the app can't download from it.",
+      canRetry: false,
+    };
+  }
+  if (page.status === 403) {
+    return {
+      message:
+        "The store refused this page (error 403). This can happen after many visits in a short time. Wait a minute, then try again.",
+      canRetry: true,
+    };
   }
   return null;
 }
