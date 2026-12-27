@@ -72,7 +72,14 @@ function storeErrorResponse(page: FetchedText, fallback: string): Response {
       error:
         page.refusal?.message ??
         (unreachable ? "Could not reach this website. Check the address and try again." : fallback),
-      ...(page.refusal ? { refused: true, canRetry: page.refusal.canRetry } : {}),
+      ...(page.refusal
+        ? {
+            refused: true,
+            canRetry: page.refusal.canRetry,
+            storeStatus: page.status,
+            ...(page.refusal.sign ? { sign: page.refusal.sign } : {}),
+          }
+        : {}),
     },
     { status },
   );

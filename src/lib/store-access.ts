@@ -54,6 +54,8 @@ export type StoreRefusal = {
   message: string;
   /** The store may answer a later visit. A login page will not change by waiting. */
   canRetry: boolean;
+  /** What gave the refusal away, so that a wrong guess of ours can be told from a real one. */
+  sign?: "header" | "title" | "small-page" | undefined;
 };
 
 export function describeStoreRefusal(page: {
@@ -73,12 +75,17 @@ export function describeStoreRefusal(page: {
       canRetry: false,
     };
   }
-  const isBotCheck =
-    page.mitigated === "challenge" ||
-    BOT_CHECK_TITLE.test(page.html) ||
-    (page.html.length < BOT_CHECK_MAX_CHARS && BOT_CHECK_MARKUP.test(page.html));
-  if (isBotCheck) {
+  const sign =
+    page.mitigated === "challenge"
+      ? "header"
+      : BOT_CHECK_TITLE.test(page.html)
+        ? "title"
+        : page.html.length < BOT_CHECK_MAX_CHARS && BOT_CHECK_MARKUP.test(page.html)
+          ? "small-page"
+          : undefined;
+  if (sign) {
     return {
+      sign,
       message:
         "The store's protection against automatic visitors stopped the app. Wait a few minutes, then try again. If it keeps happening, this store doesn't allow automatic downloads.",
       canRetry: true,
