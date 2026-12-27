@@ -92,6 +92,8 @@ export type UniversalProductDetail = {
   priceText?: string | undefined;
   images: Array<{ url: string; alt?: string }>;
   videos: Array<{ url: string; poster?: string; label: string }>;
+  /** Videos that only play inside Vimeo, YouTube or a stream, so there is no file to save. */
+  videoLinks?: string[] | undefined;
 };
 
 export type UniversalDiscoveryPayload = {
@@ -102,11 +104,16 @@ export type UniversalDiscoveryPayload = {
   initialCollectionHandle?: string | undefined;
   initialProductUrl?: string | undefined;
   directProducts?: UniversalProductSummary[] | undefined;
+  /** Pause the store's robots.txt asks for between page visits. */
+  crawlDelaySeconds?: number | undefined;
 };
 
 export type UniversalProductsResponse = {
   products: UniversalProductSummary[];
   hasMore: boolean;
+  nextPageUrl?: string | undefined;
+  /** The page has a "View More" button that only works in a browser, so this list is not complete. */
+  hasHiddenProducts?: boolean | undefined;
   totalEstimated?: number;
 };
 
@@ -184,16 +191,33 @@ const GENERIC_CATEGORY_ROOTS = new Set([
   "categories",
   "product-category",
   "shop",
+  "store",
   "catalog",
   "c",
   "cat",
   "p",
   "product",
   "products",
+  "product-page",
   "item",
   "items",
   "dp",
 ]);
+
+/** First path part of addresses like /product/oval-ring. */
+const PRODUCT_ROOTS = new Set(["product", "products", "product-page", "item", "items", "p", "dp"]);
+
+/** Middle path part of addresses like /oval-ring/pid/SKU123 or /shop/p/oval-ring. */
+const PRODUCT_MARKERS = new Set(["pid", "hid", "p", "dp", "prd", "prod", "sku"]);
+
+/** Pages that list everything the store sells. */
+const LISTING_ROOTS = new Set(["shop", "store", "catalog", "products", "all-products", "shop-all"]);
+
+const ALL_PRODUCTS_HANDLE = "all-products";
+const PRODUCT_ID_PARAM = /^(?:id|pid|prod(?:uct)?_?id|products?_id|product|item_?(?:id)?|sku)$/i;
+const CATEGORY_ID_PARAM = /^(?:cat|cat_?id|category|category_?id|cid|path)$/i;
+const TRACKING_PARAM = /^(?:utm_\w+|gclid|fbclid|msclkid|ref|source|customqueryid|queryid)$/i;
+const SCRIPT_PAGE_PATTERN = /\.(?:php|aspx?|cfm|jsp|do|cgi)$/i;
 
 const VIDEO_EXT_PATTERN = /\.(mp4|mov|m4v|webm|mkv|avi|3gp)(?:[?#]|$)/i;
 const IMAGE_EXT_PATTERN = /\.(jpe?g|png|webp|gif|avif|heic|heif|bmp|tiff?)(?:[?#]|$)/i;
@@ -201,6 +225,9 @@ const NON_MEDIA_PATH_PATTERN =
   /\.(?:svg|ico|css|js|mjs|woff2?|ttf|eot|json|xml|pdf|txt|zip|mp3|wav)$/i;
 const UI_JUNK_IMAGE_PATTERN =
   /(?:^|\/|_|-)(?:logo|favicon|sprite|placeholder|spinner|loader|pixel|spacer|1x1|arrow|chevron|whatsapp|instagram|facebook|twitter|pinterest|tiktok|youtube)(?:[-_./]|$)/i;
+/** Players that stream a video inside their own page instead of offering a file. */
+const VIDEO_PLAYER_PATTERN =
+  /https?:\/\/(?:player\.vimeo\.com\/video\/\d+(?:\?h=\w+)?|(?:www\.)?youtube(?:-nocookie)?\.com\/embed\/[\w-]{6,})/gi;
 
 function decodeHtml(value: string): string {
   return value
@@ -220,14 +247,18 @@ function decodeHtml(value: string): string {
     });
 }
 
-function stripTags(htmlFragment: string): string {
+export function stripTags(htmlFragment: string): string {
   return decodeHtml(htmlFragment.replace(/<[^>]+>/g, " "))
     .replace(/\s+/g, " ")
     .trim();
 }
 
 function readAttr(tag: string, attrName: string): string | null {
-  const regex = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i");
+  // The name must start fresh, so that asking for "src" never answers with "data-src".
+  const regex = new RegExp(
+    `(?:^|[\\s"'/])${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>"']+))`,
+    "i",
+  );
   const match = tag.match(regex);
   if (!match) return null;
   return match[1] ?? match[2] ?? match[3] ?? null;
@@ -259,11 +290,31 @@ function resolveHttpsUrl(raw: string, base: URL): string | null {
   }
   try {
     const resolved = new URL(cleaned.startsWith("//") ? `https:${cleaned}` : cleaned, base);
+    // Old pages still write http:// for files that the store also serves over HTTPS.
+    if (resolved.protocol === "http:" && !resolved.port) resolved.protocol = "https:";
     if (resolved.protocol !== "https:") return null;
     resolved.hash = "";
     return resolved.toString();
   } catch {
     return null;
+  }
+}
+
+/** Relative links count from the page's <base> address when it sets one. */
+function getDocumentBase(html: string, pageUrl: URL): URL {
+  const baseTag = html.match(/<base\b[^>]*>/i)?.[0];
+  const href = baseTag ? readAttr(baseTag, "href") : null;
+  const resolved = href ? resolveHttpsUrl(href, pageUrl) : null;
+  return resolved ? new URL(resolved) : pageUrl;
+}
+
+/** Treats store.com and www.store.com as the same store. */
+export function isSameSite(a: string, b: string): boolean {
+  try {
+    const bare = (value: string) => new URL(value).hostname.toLowerCase().replace(/^www\./, "");
+    return bare(a) === bare(b);
+  } catch {
+    return false;
   }
 }
 
@@ -279,29 +330,100 @@ function canonicalUrlKey(urlStr: string): string {
   }
 }
 
+/**
+ * Drops filters and tracking from a product address, but keeps them on stores where the
+ * product is only told apart by a parameter, such as /item.php?id=12.
+ */
+function cleanProductUrl(raw: string): string {
+  const url = new URL(raw);
+  const needsParams =
+    SCRIPT_PAGE_PATTERN.test(url.pathname) ||
+    url.pathname === "/" ||
+    Array.from(url.searchParams.keys()).some((key) => PRODUCT_ID_PARAM.test(key));
+  if (!needsParams) {
+    url.search = "";
+  } else {
+    for (const key of Array.from(url.searchParams.keys())) {
+      if (TRACKING_PARAM.test(key)) url.searchParams.delete(key);
+    }
+  }
+  return url.toString();
+}
+
+function productKey(raw: string): string {
+  try {
+    const url = new URL(cleanProductUrl(raw));
+    const search = url.search;
+    return `${canonicalUrlKey(url.toString())}${search}`.toLowerCase();
+  } catch {
+    return raw.toLowerCase();
+  }
+}
+
+function parseSrcset(srcset: string): Array<{ url: string; score: number }> {
+  const entries: Array<{ url: string; score: number }> = [];
+  let rest = srcset;
+  while (rest) {
+    rest = rest.replace(/^[\s,]+/, "");
+    // Addresses may hold commas themselves, so an entry ends at a space, not at a comma.
+    let url = rest.match(/^\S+/)?.[0];
+    if (!url) break;
+    rest = rest.slice(url.length);
+    let descriptor = "";
+    if (url.endsWith(",")) {
+      url = url.replace(/,+$/, "");
+    } else {
+      descriptor = rest.match(/^[^,]*/)?.[0] ?? "";
+      rest = rest.slice(descriptor.length);
+    }
+    const size = descriptor.trim().match(/^(\d+(?:\.\d+)?)([wx])/i);
+    const amount = size?.[1] ? Number.parseFloat(size[1]) : 0;
+    const score = !size ? 1 : size[2]?.toLowerCase() === "x" ? Math.round(amount * 1000) : amount;
+    if (!url.startsWith("data:")) entries.push({ url, score });
+  }
+  return entries;
+}
+
 function pickBestSrcsetCandidate(srcset: string): string | null {
-  const entries = srcset
-    .split(",")
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .map((part) => {
-      const pieces = part.split(/\s+/);
-      const url = pieces[0] ?? "";
-      const desc = pieces[1] ?? "";
-      const wMatch = desc.match(/^(\d+)w$/i);
-      const xMatch = desc.match(/^(\d+(?:\.\d+)?)x$/i);
-      const score = wMatch?.[1]
-        ? Number.parseInt(wMatch[1], 10)
-        : xMatch?.[1]
-          ? Math.round(Number.parseFloat(xMatch[1]) * 1000)
-          : 1;
-      return { url, score };
-    })
-    .filter((item) => Boolean(item.url));
-  if (entries.length === 0) return null;
-  entries.sort((a, b) => b.score - a.score);
+  const entries = parseSrcset(srcset).sort((a, b) => b.score - a.score);
   return entries[0]?.url ?? null;
 }
+
+const FULL_SIZE_IMAGE_ATTRS = [
+  "data-zoom-image",
+  "data-large_image",
+  "data-large-image",
+  "data-zoom-src",
+  "data-zoom",
+];
+const LATE_IMAGE_ATTRS = ["data-original", "data-lazy-src", "data-lazy", "data-src", "data-image"];
+
+/** Best address of an <img>, whichever of the usual late-loading attributes the store uses. */
+function readBestImageUrl(tag: string, base: URL): string | null {
+  const looksLikeAddress = (value: string | null) => Boolean(value && /[/.]/.test(value));
+  const candidates = [
+    ...FULL_SIZE_IMAGE_ATTRS.map((name) => readAttr(tag, name)).filter(looksLikeAddress),
+    pickBestSrcsetCandidate(readAttr(tag, "data-srcset") ?? ""),
+    pickBestSrcsetCandidate(readAttr(tag, "srcset") ?? ""),
+    ...LATE_IMAGE_ATTRS.map((name) => readAttr(tag, name)).filter(looksLikeAddress),
+    readAttr(tag, "src"),
+  ];
+  for (const candidate of candidates) {
+    const resolved = candidate ? resolveHttpsUrl(candidate, base) : null;
+    if (resolved) return unwrapResizedImage(resolved);
+  }
+  return null;
+}
+
+/** Next.js serves every photo from one address, with the real one in ?url=. */
+function unwrapResizedImage(raw: string): string {
+  const url = new URL(raw);
+  if (!/^\/_(?:next|vercel)\/image\/?$/.test(url.pathname)) return raw;
+  const inner = url.searchParams.get("url");
+  return (inner && resolveHttpsUrl(inner, url)) || raw;
+}
+
+const FULL_SIZE_WIDTH_HINT = 3000;
 
 /**
  * Strips trailing responsive resolution tokens (`-480.jpg`, `-960.jpg`, `-1600.jpg`, `_800x800.jpg`, `?width=...`)
@@ -322,19 +444,54 @@ function canonicalImageVariantStem(rawUrl: string): { stem: string; widthHint: n
         /[-_](?:1600|1440|1280|1200|1080|1024|960|800|768|720|640|600|480|400|320|300|240|150)(?:x\d{2,4})?(?:@[23]x)?$/i,
         "",
       )
-      .replace(/_(?:pico|icon|thumb|small|compact|medium|large|grande|master)$/i, "");
+      .replace(/_(?:pico|icon|thumb|small|compact|medium|large|grande|master)$/i, "")
+      // Magento keeps each size of a photo in its own cache folder.
+      .replace(/\/cache\/[^/]+\//i, "/");
+    // Without a file name, the parameters are what tells two photos apart.
+    if (!IMAGE_EXT_PATTERN.test(u.pathname)) {
+      for (const key of ["width", "w", "height", "h", "quality", "q", "dpr", "fit", "auto"]) {
+        u.searchParams.delete(key);
+      }
+    } else {
+      u.search = "";
+    }
     return {
-      stem: `${u.origin}${stemPath}`.toLowerCase(),
-      widthHint: widthHint || 1000,
+      stem: `${u.origin}${stemPath}${u.search}`.toLowerCase(),
+      widthHint: widthHint || FULL_SIZE_WIDTH_HINT,
     };
   } catch {
     return { stem: rawUrl.toLowerCase(), widthHint: 0 };
   }
 }
 
+function schemaTypes(node: Record<string, unknown>): string[] {
+  const raw = node["@type"];
+  return (Array.isArray(raw) ? raw : [raw]).map((type) =>
+    String(type ?? "")
+      .replace(/^https?:\/\/schema\.org\//i, "")
+      .toLowerCase(),
+  );
+}
+
+function isProductNode(node: Record<string, unknown>): boolean {
+  return schemaTypes(node).some((type) => type === "product" || type === "productgroup");
+}
+
+function schemaImageUrls(value: unknown): string[] {
+  if (typeof value === "string") return [value];
+  if (Array.isArray(value)) return value.flatMap(schemaImageUrls);
+  if (value && typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    const url = rec["contentUrl"] ?? rec["url"];
+    return typeof url === "string" ? [url] : [];
+  }
+  return [];
+}
+
 function extractJsonLdObjects(html: string): Array<Record<string, unknown>> {
   const results: Array<Record<string, unknown>> = [];
-  const regex = /<script[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  const regex =
+    /<script[^>]*type\s*=\s*["']?application\/ld\+json["']?[^>]*>([\s\S]*?)<\/script>/gi;
 
   const visit = (node: unknown) => {
     if (!node) return;
@@ -346,6 +503,7 @@ function extractJsonLdObjects(html: string): Array<Record<string, unknown>> {
       const rec = node as Record<string, unknown>;
       if (rec["@type"]) results.push(rec);
       if (Array.isArray(rec["@graph"])) visit(rec["@graph"]);
+      if (rec["mainEntity"]) visit(rec["mainEntity"]);
     }
   };
 
@@ -355,7 +513,12 @@ function extractJsonLdObjects(html: string): Array<Record<string, unknown>> {
     try {
       visit(JSON.parse(body) as unknown);
     } catch {
-      // Skip malformed JSON-LD script blocks on external websites.
+      try {
+        // Many stores leave raw line breaks inside descriptions, which strict JSON refuses.
+        visit(JSON.parse(body.replace(/\s+/g, " ")) as unknown);
+      } catch {
+        // Skip malformed JSON-LD script blocks on external websites.
+      }
     }
   }
   return results;
@@ -377,87 +540,199 @@ function parsePriceToCents(raw: unknown): number | null {
 export function parseSitemapXmlUrls(xml: string): {
   sitemapIndexUrls: string[];
   pageUrls: string[];
+  /** One-level .html pages listed with photos: how Magento lists its products. */
+  flatProductUrls: string[];
 } {
   const sitemapIndexUrls: string[] = [];
   const pageUrls: string[] = [];
+  const flatProductUrls: string[] = [];
 
   for (const block of xml.matchAll(/<sitemap\b[^>]*>[\s\S]*?<\/sitemap>/gi)) {
     const loc = block[0].match(/<loc[^>]*>([\s\S]*?)<\/loc>/i)?.[1];
-    if (loc) sitemapIndexUrls.push(decodeHtml(loc).trim());
+    if (loc) sitemapIndexUrls.push(readSitemapLoc(loc));
   }
   for (const block of xml.matchAll(/<url\b[^>]*>[\s\S]*?<\/url>/gi)) {
     const loc = block[0].match(/<loc[^>]*>([\s\S]*?)<\/loc>/i)?.[1];
-    if (loc) pageUrls.push(decodeHtml(loc).trim());
+    if (!loc) continue;
+    const pageUrl = readSitemapLoc(loc);
+    pageUrls.push(pageUrl);
+    if (/^https?:\/\/[^/]+\/[^/]+\.html$/i.test(pageUrl) && /<image:image\b/i.test(block[0])) {
+      flatProductUrls.push(pageUrl);
+    }
   }
   if (sitemapIndexUrls.length === 0 && pageUrls.length === 0) {
     for (const m of xml.matchAll(/<loc[^>]*>([\s\S]*?)<\/loc>/gi)) {
-      const loc = decodeHtml(m[1] ?? "").trim();
+      const loc = readSitemapLoc(m[1] ?? "");
       if (!loc) continue;
       if (/\.xml(?:[?#]|$)/i.test(loc)) sitemapIndexUrls.push(loc);
       else pageUrls.push(loc);
     }
   }
-  return { sitemapIndexUrls, pageUrls };
+  return { sitemapIndexUrls, pageUrls, flatProductUrls };
 }
 
-function classifyPathCategory(pathname: string): {
+function readSitemapLoc(raw: string): string {
+  return decodeHtml(raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")).trim();
+}
+
+/** Tells from its address what a sitemap file lists. */
+export function classifySitemapUrl(
+  sitemapUrl: string,
+): "product" | "category" | "editorial" | "other" {
+  const name = sitemapUrl.replace(/^https?:\/\/[^/]+/i, "");
+  if (/categor|product_cat|collection|department/i.test(name)) return "category";
+  if (/brand|vendor|manufactur|product_tag/i.test(name)) return "other";
+  // The word "sitemap" itself contains "item", so that one has to stand on its own.
+  if (/product|(?:^|[/_-])items?(?![a-z])/i.test(name)) return "product";
+  if (/blog|post|news|article|author|journal|stor(?:y|ies)|tag/i.test(name)) return "editorial";
+  return "other";
+}
+
+function stripPageExtension(segment: string): string {
+  return segment.replace(/\.(?:html?|php|aspx?)$/i, "");
+}
+
+function isLocaleSegment(segment: string): boolean {
+  return (
+    /^[a-z]{2}(?:[-_][a-z]{2})?$/i.test(segment) &&
+    !GENERIC_CATEGORY_ROOTS.has(segment.toLowerCase())
+  );
+}
+
+type ClassifiedPath = {
   categorySlug: string;
   categoryTitle: string;
   isLikelyProduct: boolean;
+  /** The address itself says "product", so no other hint is needed. */
+  isCertainProduct: boolean;
+  /** Address to open for the category when the store never links to it directly. */
+  categoryPath: string;
   productSlug?: string;
-} | null {
-  const segments = pathname.split("/").filter(Boolean);
+};
+
+function classifyPathCategory(pathname: string): ClassifiedPath | null {
+  const all = pathname.split("/").filter(Boolean);
+  const locale = all.length > 1 && isLocaleSegment(all[0] ?? "") ? `/${all[0]}` : "";
+  const segments = locale ? all.slice(1) : all;
   if (segments.length === 0) return null;
 
-  const first = (segments[0] ?? "").toLowerCase();
+  const first = stripPageExtension(segments[0] ?? "").toLowerCase();
   if (NON_CATALOG_SEGMENTS.has(first) || NON_MEDIA_PATH_PATTERN.test(pathname)) return null;
+
+  const tailSlug = stripPageExtension(segments[segments.length - 1] ?? "");
+  const allProducts = (productSlug: string): ClassifiedPath => ({
+    categorySlug: ALL_PRODUCTS_HANDLE,
+    categoryTitle: "All Products",
+    isLikelyProduct: true,
+    isCertainProduct: true,
+    categoryPath: "/",
+    productSlug,
+  });
+
+  // e.g. /oval-ring/pid/SKU123 (name before the marker) or /shop/p/oval-ring (name after it)
+  const marker = segments.findIndex(
+    (part, index) => index > 0 && PRODUCT_MARKERS.has(part.toLowerCase()),
+  );
+  if (marker > 0 && segments[marker + 1]) {
+    const before = segments[marker - 1] ?? "";
+    return allProducts(GENERIC_CATEGORY_ROOTS.has(before.toLowerCase()) ? tailSlug : before);
+  }
 
   // e.g. /collections/rings/products/oval OR /category/rings/item
   if (GENERIC_CATEGORY_ROOTS.has(first)) {
-    if (segments.length === 1) return null;
-    if (
-      first === "product" ||
-      first === "products" ||
-      first === "item" ||
-      first === "items" ||
-      first === "p" ||
-      first === "dp"
-    ) {
-      const tailSlug = segments[segments.length - 1];
+    if (segments.length === 1) {
+      if (!LISTING_ROOTS.has(first)) return null;
       return {
-        categorySlug: "all-products",
+        categorySlug: ALL_PRODUCTS_HANDLE,
         categoryTitle: "All Products",
-        isLikelyProduct: true,
-        ...(tailSlug ? { productSlug: tailSlug } : {}),
+        isLikelyProduct: false,
+        isCertainProduct: false,
+        categoryPath: pathname,
       };
     }
-    const categorySlug = safeAssetName(segments[1] ?? "catalog");
+    if (PRODUCT_ROOTS.has(first)) return allProducts(tailSlug);
+    const categorySlug = safeAssetName(stripPageExtension(segments[1] ?? "catalog"));
     if (NON_CATALOG_SEGMENTS.has(categorySlug)) return null;
-    const tailSlug = segments[segments.length - 1];
+    const isLikelyProduct = segments.length >= 3 && !/^page$/i.test(segments[2] ?? "");
     return {
       categorySlug,
       categoryTitle: titleFromSlug(segments[1] ?? categorySlug),
-      isLikelyProduct: segments.length >= 3 && !/^page$/i.test(segments[2] ?? ""),
-      ...(segments.length >= 3 && tailSlug ? { productSlug: tailSlug } : {}),
+      isLikelyProduct,
+      isCertainProduct: isLikelyProduct && PRODUCT_ROOTS.has((segments[2] ?? "").toLowerCase()),
+      categoryPath: `${locale}/${segments[0]}/${segments[1]}/`,
+      ...(segments.length >= 3 ? { productSlug: tailSlug } : {}),
     };
   }
 
   // e.g. /rings/ or /rings/quill-emerald-cut-solitaire-vr260001/
-  const second = (segments[1] ?? "").toLowerCase();
-  if (segments.length >= 2 && second === "page") {
-    return {
-      categorySlug: safeAssetName(first),
-      categoryTitle: titleFromSlug(first),
-      isLikelyProduct: false,
-    };
-  }
-  const tailSlug = segments[segments.length - 1];
+  const isLikelyProduct = segments.length >= 2 && (segments[1] ?? "").toLowerCase() !== "page";
   return {
     categorySlug: safeAssetName(first),
     categoryTitle: titleFromSlug(first),
-    isLikelyProduct: segments.length >= 2,
-    ...(segments.length >= 2 && tailSlug ? { productSlug: tailSlug } : {}),
+    isLikelyProduct,
+    isCertainProduct: false,
+    categoryPath: `${locale}/${segments[0]}/`,
+    ...(isLikelyProduct ? { productSlug: tailSlug } : {}),
   };
+}
+
+/** Like classifyPathCategory, but also understands /list.php?cat=3 and /item.php?id=12. */
+function classifyCatalogUrl(url: URL): ClassifiedPath | null {
+  const keys = Array.from(url.searchParams.keys());
+  if (!SCRIPT_PAGE_PATTERN.test(url.pathname) || keys.length === 0) {
+    return classifyPathCategory(url.pathname);
+  }
+  const script = stripPageExtension(url.pathname.split("/").pop() ?? "").toLowerCase();
+  if (NON_CATALOG_SEGMENTS.has(script)) return null;
+  const isListScript = /cat|list|collection|shop/.test(script);
+  if (!isListScript && keys.some((key) => PRODUCT_ID_PARAM.test(key))) {
+    const id = keys.find((key) => PRODUCT_ID_PARAM.test(key)) ?? "id";
+    return {
+      categorySlug: ALL_PRODUCTS_HANDLE,
+      categoryTitle: "All Products",
+      isLikelyProduct: true,
+      isCertainProduct: true,
+      categoryPath: "/",
+      productSlug: `${script}-${url.searchParams.get(id) ?? ""}`,
+    };
+  }
+  const categoryKey = keys.find((key) => CATEGORY_ID_PARAM.test(key) || PRODUCT_ID_PARAM.test(key));
+  if (!categoryKey) return null;
+  const slug = safeAssetName(`${script}-${url.searchParams.get(categoryKey) ?? ""}`);
+  return {
+    categorySlug: slug,
+    categoryTitle: titleFromSlug(slug),
+    isLikelyProduct: false,
+    isCertainProduct: false,
+    categoryPath: `${url.pathname}${url.search}`,
+  };
+}
+
+function productSlugFromUrl(url: URL): string {
+  const segments = url.pathname.split("/").filter(Boolean);
+  return (
+    classifyCatalogUrl(url)?.productSlug ||
+    stripPageExtension(segments[segments.length - 1] ?? "") ||
+    "product"
+  );
+}
+
+/** True when this page shows one product, not a list of them. */
+function isProductPage(
+  html: string,
+  pageUrl: URL,
+  jsonLdNodes: Array<Record<string, unknown>>,
+): boolean {
+  if (pageUrl.pathname === "/" && !pageUrl.search) return false;
+  const productNodes = jsonLdNodes.filter(isProductNode);
+  if (productNodes.length > 0) {
+    if (jsonLdNodes.some((node) => schemaTypes(node).includes("itemlist"))) {
+      return Boolean(classifyCatalogUrl(pageUrl)?.isCertainProduct);
+    }
+    const names = new Set(productNodes.map((node) => String(node["name"] ?? "")));
+    return names.size === 1 || Boolean(classifyCatalogUrl(pageUrl)?.isCertainProduct);
+  }
+  return /<meta[^>]*og:type["'][^>]*content\s*=\s*["'](?:og:)?product["']/i.test(html);
 }
 
 export type WpStoreCategoryInput = {
@@ -473,6 +748,10 @@ export function extractCollectionsFromSiteData(input: {
   targetUrl: string;
   html: string;
   sitemapUrls: string[];
+  /** Addresses the store's own sitemaps list as products. */
+  sitemapProductUrls?: string[];
+  /** Addresses the store's own sitemaps list as categories. */
+  sitemapCategoryUrls?: string[];
   wpCategories?: WpStoreCategoryInput[];
 }): {
   engine: "woocommerce" | "sitemap+html" | "html";
@@ -481,107 +760,162 @@ export function extractCollectionsFromSiteData(input: {
   initialCollectionHandle?: string;
   initialProductUrl?: string;
 } {
-  const baseUrl = new URL(input.targetUrl);
+  const pageUrl = new URL(input.targetUrl);
+  const baseUrl = getDocumentBase(input.html, pageUrl);
   const originUrl = new URL(input.origin);
   const titleMatch = input.html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   const siteTitle =
     (titleMatch?.[1] ? decodeHtml(titleMatch[1]).replace(/\s+/g, " ").trim() : "") ||
     originUrl.hostname.replace(/^www\./, "");
 
-  // 1. WooCommerce Store API categories take priority when available
+  // 1. Analyze JSON-LD on the target page (detect if user pasted a Product page or Collection page directly)
+  const jsonLdNodes = extractJsonLdObjects(input.html);
+  const targetIsProduct = isProductPage(input.html, pageUrl, jsonLdNodes);
+
+  // 2. WooCommerce Store API categories take priority when available
   if (input.wpCategories && input.wpCategories.length > 0) {
-    const wcCollections: UniversalCollection[] = input.wpCategories
-      .filter((cat) => (cat.count ?? 0) > 0)
-      .map((cat) => ({
-        id: `wc:${cat.id}`,
-        title: decodeHtml(cat.name),
-        handle: `wc:${cat.id}`,
-        url: `${input.origin}/product-category/${encodeURIComponent(cat.slug)}/`,
-        products_count: cat.count ?? 0,
-        image: cat.image?.src ? { src: cat.image.src, alt: cat.image.alt ?? cat.name } : null,
-        source: "woocommerce",
-      }));
+    const usable = input.wpCategories.filter((cat) => (cat.count ?? 0) > 0);
+    const wcCollections: UniversalCollection[] = usable.map((cat) => ({
+      id: `wc:${cat.id}`,
+      title: decodeHtml(cat.name),
+      handle: `wc:${cat.id}`,
+      url: `${input.origin}/product-category/${encodeURIComponent(cat.slug)}/`,
+      products_count: cat.count ?? 0,
+      image: cat.image?.src ? { src: cat.image.src, alt: cat.image.alt ?? cat.name } : null,
+      source: "woocommerce",
+    }));
     if (wcCollections.length > 0) {
-      const targetMatch = wcCollections.find(
-        (col) =>
-          baseUrl.pathname.toLowerCase().includes(`/${col.handle.replace(/^wc:/, "")}`) ||
-          baseUrl.pathname.toLowerCase().includes(safeAssetName(col.title)),
-      );
-      const initialHandle = targetMatch?.handle ?? wcCollections[0]?.handle;
+      const pathParts = pageUrl.pathname.toLowerCase().split("/").filter(Boolean);
+      const targetIndex = usable.findIndex((cat) => pathParts.includes(cat.slug.toLowerCase()));
+      const initialHandle = (wcCollections[targetIndex] ?? wcCollections[0])?.handle;
       return {
         engine: "woocommerce",
         siteTitle,
         collections: wcCollections,
         ...(initialHandle ? { initialCollectionHandle: initialHandle } : {}),
+        ...(targetIsProduct ? { initialProductUrl: input.targetUrl } : {}),
       };
     }
   }
 
-  // 2. Analyze JSON-LD on the target page (detect if user pasted a Product page or Collection page directly)
-  const jsonLdNodes = extractJsonLdObjects(input.html);
-  const hasProductSchemaOnTarget = jsonLdNodes.some((node) => {
-    const t = String(node["@type"] ?? "").toLowerCase();
-    return t === "product" || t === "productgroup";
-  });
-
   // 3. Collect category groups from XML sitemaps + target page anchors
-  const groupedUrls = new Map<
-    string,
-    {
-      handle: string;
-      title: string;
-      url: string;
-      productUrls: Set<string>;
-      image: string | null;
-      source: UniversalCollection["source"];
-    }
-  >();
+  type Group = {
+    handle: string;
+    title: string;
+    url: string;
+    urlIsConfirmed: boolean;
+    productUrls: Set<string>;
+    image: string | null;
+    source: UniversalCollection["source"];
+    isListed: boolean;
+  };
+  const groupedUrls = new Map<string, Group>();
 
   const ensureGroup = (
     handle: string,
     title: string,
     url: string,
     source: UniversalCollection["source"],
-  ) => {
-    const existing = groupedUrls.get(handle);
-    if (!existing) {
-      groupedUrls.set(handle, {
+  ): Group => {
+    let group = groupedUrls.get(handle);
+    if (!group) {
+      group = {
         handle,
         title,
         url,
+        urlIsConfirmed: false,
         productUrls: new Set(),
         image: null,
         source,
-      });
-    } else if (!existing.url && url) {
-      existing.url = url;
+        isListed: false,
+      };
+      groupedUrls.set(handle, group);
     }
-    return groupedUrls.get(handle)!;
+    return group;
+  };
+  const confirmGroupUrl = (group: Group, url: string) => {
+    group.isListed = true;
+    if (!group.urlIsConfirmed) {
+      group.url = url;
+      group.urlIsConfirmed = true;
+    }
+  };
+  const addProduct = (url: URL, known: ClassifiedPath | null, source: Group["source"]) => {
+    const inCategory = known?.isLikelyProduct ? known : null;
+    const group = ensureGroup(
+      inCategory?.categorySlug ?? ALL_PRODUCTS_HANDLE,
+      inCategory?.categoryTitle ?? "All Products",
+      `${input.origin}${inCategory?.categoryPath ?? "/"}`,
+      source,
+    );
+    group.productUrls.add(productKey(url.toString()));
+    return group;
   };
 
-  for (const rawUrl of input.sitemapUrls) {
-    let parsed: URL;
-    try {
-      parsed = new URL(rawUrl, originUrl);
-    } catch {
+  const parseStoreUrl = (raw: string): URL | null => {
+    const resolved = resolveHttpsUrl(raw, originUrl);
+    return resolved && isSameSite(resolved, input.origin) ? new URL(resolved) : null;
+  };
+  const productKeys = new Set((input.sitemapProductUrls ?? []).map(productKey));
+
+  for (const rawUrl of input.sitemapProductUrls ?? []) {
+    const parsed = parseStoreUrl(rawUrl);
+    if (!parsed || parsed.pathname === "/") continue;
+    const classified = classifyCatalogUrl(parsed);
+    if (
+      classified &&
+      !classified.isLikelyProduct &&
+      LISTING_ROOTS.has(parsed.pathname.replace(/\//g, ""))
+    ) {
       continue;
     }
-    if (parsed.origin !== originUrl.origin) continue;
-    const classified = classifyPathCategory(parsed.pathname);
-    if (!classified) continue;
+    addProduct(parsed, classified, "sitemap");
+  }
 
-    const colPath =
-      classified.categorySlug === "all-products"
-        ? input.origin
-        : `${input.origin}/${classified.categorySlug}/`;
-    const group = ensureGroup(
-      classified.categorySlug,
-      classified.categoryTitle,
-      colPath,
-      "sitemap",
-    );
+  const addCategory = (url: URL, title: string, source: Group["source"]): Group | null => {
+    const classified = classifyCatalogUrl(url);
+    if (!classified) return null;
+    // A deeper category such as /bestseller/rings gets a name of its own.
+    const handle = classified.isLikelyProduct
+      ? safeAssetName(
+          url.pathname
+            .split("/")
+            .filter((part) => part && !GENERIC_CATEGORY_ROOTS.has(part.toLowerCase()))
+            .map(stripPageExtension)
+            .join("-"),
+        )
+      : classified.categorySlug;
+    const fallbackTitle = classified.isLikelyProduct
+      ? titleFromSlug(classified.productSlug ?? handle)
+      : classified.categoryTitle;
+    const group = ensureGroup(handle, title || fallbackTitle, url.toString(), source);
+    confirmGroupUrl(group, url.toString());
+    return group;
+  };
+
+  for (const rawUrl of input.sitemapCategoryUrls ?? []) {
+    const parsed = parseStoreUrl(rawUrl);
+    if (parsed && !productKeys.has(productKey(rawUrl))) addCategory(parsed, "", "sitemap");
+  }
+
+  for (const rawUrl of input.sitemapUrls) {
+    const parsed = parseStoreUrl(rawUrl);
+    if (!parsed || productKeys.has(productKey(rawUrl))) continue;
+    const classified = classifyCatalogUrl(parsed);
+    if (!classified) continue;
     if (classified.isLikelyProduct) {
-      group.productUrls.add(parsed.toString());
+      addProduct(parsed, classified, "sitemap");
+    } else {
+      const group = ensureGroup(
+        classified.categorySlug,
+        classified.categoryTitle,
+        parsed.toString(),
+        "sitemap",
+      );
+      if (!group.urlIsConfirmed) {
+        group.url = parsed.toString();
+        group.urlIsConfirmed = true;
+      }
     }
   }
 
@@ -590,71 +924,46 @@ export function extractCollectionsFromSiteData(input: {
   for (const match of input.html.matchAll(anchorRegex)) {
     const attrs = match[1] ?? "";
     const inner = match[2] ?? "";
-    const hrefMatch = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
-    const rawHref = hrefMatch?.[1] ?? hrefMatch?.[2];
+    const rawHref = readAttr(attrs, "href");
     if (!rawHref) continue;
 
     const resolved = resolveHttpsUrl(rawHref, baseUrl);
-    if (!resolved) continue;
+    if (!resolved || !isSameSite(resolved, input.origin)) continue;
     const parsed = new URL(resolved);
-    if (parsed.origin !== originUrl.origin || parsed.search) continue;
-
-    const classified = classifyPathCategory(parsed.pathname);
+    const classified = classifyCatalogUrl(parsed);
     if (!classified) continue;
+    const isProduct = classified.isCertainProduct || productKeys.has(productKey(resolved));
+    // Filtered views of a category, such as ?in_stock=yes, are not categories of their own.
+    if (parsed.search && !isProduct && !SCRIPT_PAGE_PATTERN.test(parsed.pathname)) continue;
 
-    const anchorImgMatch = inner.match(/<img\b[^>]*>/i);
-    let anchorImage: string | null = null;
-    if (anchorImgMatch?.[0]) {
-      const imgTag = anchorImgMatch[0];
-      const cand =
-        pickBestSrcsetCandidate(readAttr(imgTag, "srcset") ?? "") ??
-        readAttr(imgTag, "data-src") ??
-        readAttr(imgTag, "src");
-      if (cand) {
-        const resolvedImg = resolveHttpsUrl(cand, baseUrl);
-        if (resolvedImg && !UI_JUNK_IMAGE_PATTERN.test(resolvedImg)) {
-          anchorImage = resolvedImg;
-        }
-      }
-    }
+    const imgTag = inner.match(/<img\b[^>]*>/i)?.[0];
+    const imageCandidate = imgTag ? readBestImageUrl(imgTag, baseUrl) : null;
+    const anchorImage =
+      imageCandidate && !UI_JUNK_IMAGE_PATTERN.test(imageCandidate) ? imageCandidate : null;
 
-    const segments = parsed.pathname.split("/").filter(Boolean);
-    const isCategoryLanding =
-      !classified.isLikelyProduct ||
-      (segments.length === 2 && GENERIC_CATEGORY_ROOTS.has((segments[0] ?? "").toLowerCase()));
-
-    if (isCategoryLanding) {
-      const linkText = stripTags(inner);
-      const cleanTitle =
-        linkText && linkText.length >= 2 && linkText.length <= 42
-          ? linkText
-          : classified.categoryTitle;
-      const group = ensureGroup(
-        classified.categorySlug,
-        cleanTitle,
-        parsed.toString(),
-        "navigation",
-      );
-      if (!group.image && anchorImage) group.image = anchorImage;
-      // Upgrade title if navigation gave a nicer label than slug
-      if (linkText && linkText.length >= 2 && linkText.length <= 36) {
-        group.title = linkText;
-      }
-    } else {
-      const colUrl = `${input.origin}/${classified.categorySlug}/`;
-      const group = ensureGroup(
-        classified.categorySlug,
-        classified.categoryTitle,
-        colUrl,
+    if (isProduct || classified.isLikelyProduct) {
+      const group = addProduct(
+        parsed,
+        classified,
         input.sitemapUrls.length > 0 ? "sitemap" : "navigation",
       );
-      group.productUrls.add(parsed.toString());
       if (!group.image && anchorImage) group.image = anchorImage;
+    } else {
+      const linkText = stripTags(inner);
+      const usableText = linkText.length >= 2 && linkText.length <= 42 ? linkText : "";
+      const group = addCategory(parsed, usableText, "navigation");
+      if (!group) continue;
+      group.source = "navigation";
+      if (!group.image && anchorImage) group.image = anchorImage;
+      // Upgrade title if navigation gave a nicer label than slug
+      if (usableText && usableText.length <= 36 && group.handle !== ALL_PRODUCTS_HANDLE) {
+        group.title = usableText;
+      }
     }
   }
 
   let collections: UniversalCollection[] = Array.from(groupedUrls.values())
-    .filter((entry) => entry.productUrls.size > 0 || entry.source === "navigation")
+    .filter((entry) => entry.productUrls.size > 0 || entry.isListed)
     .map((entry) => ({
       id: entry.handle,
       title: entry.title,
@@ -667,34 +976,32 @@ export function extractCollectionsFromSiteData(input: {
     .sort((a, b) => b.products_count - a.products_count || a.title.localeCompare(b.title));
 
   // If the user entered a specific collection URL (or nested URL), make sure it's represented & selected
-  const targetPathname = baseUrl.pathname.replace(/\/+$/, "") || "/";
+  const targetPathname = pageUrl.pathname.replace(/\/+$/, "") || "/";
   let initialCollectionHandle: string | undefined;
 
-  if (targetPathname !== "/" && !hasProductSchemaOnTarget) {
-    const targetInfo = classifyPathCategory(baseUrl.pathname);
-    const matched = targetInfo
-      ? collections.find(
-          (c) =>
-            c.handle === targetInfo.categorySlug ||
-            canonicalUrlKey(c.url) === canonicalUrlKey(input.targetUrl),
-        )
-      : collections.find((c) => canonicalUrlKey(c.url) === canonicalUrlKey(input.targetUrl));
+  if (targetPathname !== "/" && !targetIsProduct) {
+    const targetInfo = classifyCatalogUrl(pageUrl);
+    const matched =
+      collections.find((c) => productKey(c.url) === productKey(input.targetUrl)) ??
+      (targetInfo && !targetInfo.isLikelyProduct
+        ? collections.find((c) => c.handle === targetInfo.categorySlug)
+        : undefined);
     if (matched) {
       initialCollectionHandle = matched.handle;
     } else {
       const customHandle = safeAssetName(
-        baseUrl.pathname.split("/").filter(Boolean).join("-") || "selected-collection",
+        pageUrl.pathname.split("/").filter(Boolean).join("-") || "selected-collection",
       );
       const customCol: UniversalCollection = {
         id: customHandle,
-        title: titleFromSlug(baseUrl.pathname.split("/").filter(Boolean).pop() ?? siteTitle),
+        title: titleFromSlug(pageUrl.pathname.split("/").filter(Boolean).pop() ?? siteTitle),
         handle: customHandle,
         url: input.targetUrl,
         products_count: 0,
         image: null,
         source: "page",
       };
-      collections = [customCol, ...collections];
+      collections = [customCol, ...collections.filter((c) => c.handle !== customHandle)];
       initialCollectionHandle = customHandle;
     }
   }
@@ -715,23 +1022,79 @@ export function extractCollectionsFromSiteData(input: {
   }
 
   if (!initialCollectionHandle) {
-    if (hasProductSchemaOnTarget) {
-      const prodClass = classifyPathCategory(baseUrl.pathname);
-      initialCollectionHandle =
-        collections.find((c) => c.handle === prodClass?.categorySlug)?.handle ??
-        collections[0]?.handle;
-    } else {
-      initialCollectionHandle = collections[0]?.handle;
-    }
+    const targetCategory = targetIsProduct ? classifyCatalogUrl(pageUrl)?.categorySlug : undefined;
+    // Open a real category first: "All Products" often has no photos until each page is read.
+    initialCollectionHandle = (
+      collections.find((c) => c.handle === targetCategory) ??
+      collections.find((c) => c.handle !== ALL_PRODUCTS_HANDLE && c.source === "navigation") ??
+      collections[0]
+    )?.handle;
   }
 
   return {
-    engine: input.sitemapUrls.length > 0 ? "sitemap+html" : "html",
+    engine: input.sitemapUrls.length + productKeys.size > 0 ? "sitemap+html" : "html",
     siteTitle,
     collections,
     ...(initialCollectionHandle ? { initialCollectionHandle } : {}),
-    ...(hasProductSchemaOnTarget ? { initialProductUrl: input.targetUrl } : {}),
+    ...(targetIsProduct ? { initialProductUrl: input.targetUrl } : {}),
   };
+}
+
+/** Lists one page of products straight from the store's sitemap. */
+export function listSitemapProducts(input: {
+  collectionHandle: string;
+  collectionUrl: string;
+  sitemapUrls: string[];
+  sitemapProductUrls?: string[];
+  page?: number;
+  pageSize?: number;
+}): { products: UniversalProductSummary[]; hasMore: boolean } {
+  const page = Math.max(1, input.page ?? 1);
+  const pageSize = input.pageSize ?? UNIVERSAL_PAGE_SIZE;
+  const known = new Set((input.sitemapProductUrls ?? []).map(productKey));
+  const wantsAll = input.collectionHandle === ALL_PRODUCTS_HANDLE;
+  const folder = new URL(input.collectionUrl).pathname
+    .replace(/\/+$/, "")
+    .replace(/\.html?$/i, "")
+    .toLowerCase();
+
+  const matching = new Map<string, URL>();
+  for (const raw of [...(input.sitemapProductUrls ?? []), ...input.sitemapUrls]) {
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      continue;
+    }
+    const key = productKey(raw);
+    const classified = classifyCatalogUrl(url);
+    const isKnown = known.has(key) && url.pathname !== "/";
+    if (!isKnown && !classified?.isLikelyProduct) continue;
+    if (isKnown && classified && !classified.isLikelyProduct) {
+      if (LISTING_ROOTS.has(url.pathname.replace(/\//g, ""))) continue;
+    }
+    const inFolder = folder !== "" && url.pathname.toLowerCase().startsWith(`${folder}/`);
+    const inGroup = classified?.isLikelyProduct
+      ? classified.categorySlug === input.collectionHandle
+      : false;
+    if (wantsAll ? isKnown || inGroup : inFolder || inGroup) matching.set(key, url);
+  }
+
+  const start = (page - 1) * pageSize;
+  const products = Array.from(matching.entries())
+    .slice(start, start + pageSize)
+    .map(([key, url]) => {
+      const slug = productSlugFromUrl(url);
+      return {
+        id: key,
+        title: titleFromSlug(slug),
+        handle: safeAssetName(slug),
+        url: cleanProductUrl(url.toString()),
+        collectionHandle: input.collectionHandle,
+        images: [],
+      };
+    });
+  return { products, hasMore: start + pageSize < matching.size };
 }
 
 export function extractCollectionProductsFromHtml(input: {
@@ -739,16 +1102,19 @@ export function extractCollectionProductsFromHtml(input: {
   pageUrl: string;
   collectionHandle: string;
   sitemapUrls?: string[];
+  sitemapProductUrls?: string[];
   page?: number;
   pageSize?: number;
 }): {
   products: UniversalProductSummary[];
   hasMore: boolean;
   nextPageUrl?: string;
+  hasHiddenProducts?: boolean;
 } {
-  const baseUrl = new URL(input.pageUrl);
+  const pageUrl = new URL(input.pageUrl);
+  const baseUrl = getDocumentBase(input.html, pageUrl);
   const page = Math.max(1, input.page ?? 1);
-  const pageSize = input.pageSize ?? UNIVERSAL_PAGE_SIZE;
+  const pageKey = productKey(input.pageUrl);
 
   const byUrl = new Map<string, UniversalProductSummary>();
 
@@ -756,33 +1122,27 @@ export function extractCollectionProductsFromHtml(input: {
     url: string;
     title: string;
     imageSrc?: string | null;
-    priceText?: string;
     priceCents?: number | null;
-    vendor?: string;
-    productType?: string;
   }) => {
-    const key = canonicalUrlKey(candidate.url);
-    const parsed = new URL(candidate.url);
-    const segs = parsed.pathname.split("/").filter(Boolean);
-    const rawSlug = segs[segs.length - 1] ?? "item";
-    if (!rawSlug || /^page$/i.test(segs[segs.length - 2] ?? "")) return;
-    if (NON_CATALOG_SEGMENTS.has(rawSlug.toLowerCase())) return;
-    if (key === canonicalUrlKey(input.pageUrl)) return;
+    const key = productKey(candidate.url);
+    if (key === pageKey) return;
+    const url = new URL(cleanProductUrl(candidate.url));
+    const slug = productSlugFromUrl(url);
+    if (NON_CATALOG_SEGMENTS.has(slug.toLowerCase())) return;
+    if (/\/page\/\d+\/?$/i.test(url.pathname)) return;
 
     const existing = byUrl.get(key);
-    const cleanTitle = candidate.title.trim() || titleFromSlug(rawSlug);
+    const slugTitle = titleFromSlug(slug);
+    const cleanTitle = decodeHtml(candidate.title).trim() || slugTitle;
     const imageEntry = candidate.imageSrc ? [{ src: candidate.imageSrc, alt: cleanTitle }] : [];
 
     if (!existing) {
       byUrl.set(key, {
         id: key,
         title: cleanTitle,
-        handle: safeAssetName(rawSlug),
-        url: parsed.toString(),
+        handle: safeAssetName(slug),
+        url: url.toString(),
         collectionHandle: input.collectionHandle,
-        ...(candidate.productType ? { product_type: candidate.productType } : {}),
-        ...(candidate.vendor ? { vendor: candidate.vendor } : {}),
-        ...(candidate.priceText ? { priceText: candidate.priceText } : {}),
         ...(candidate.priceCents !== undefined ? { priceCents: candidate.priceCents } : {}),
         images: imageEntry,
       });
@@ -790,218 +1150,208 @@ export function extractCollectionProductsFromHtml(input: {
       if (existing.images.length === 0 && imageEntry.length > 0) {
         existing.images = imageEntry;
       }
-      if (existing.title === titleFromSlug(rawSlug) && cleanTitle !== existing.title) {
+      if (existing.title === slugTitle && cleanTitle !== existing.title) {
         existing.title = cleanTitle;
       }
       if (!existing.priceCents && candidate.priceCents) existing.priceCents = candidate.priceCents;
-      if (!existing.priceText && candidate.priceText) existing.priceText = candidate.priceText;
     }
   };
 
   // 1. JSON-LD ItemList / Product cards
-  const jsonLdNodes = extractJsonLdObjects(input.html);
-  for (const node of jsonLdNodes) {
-    const t = String(node["@type"] ?? "").toLowerCase();
-    if (t === "itemlist" && Array.isArray(node["itemListElement"])) {
+  for (const node of extractJsonLdObjects(input.html)) {
+    if (schemaTypes(node).includes("itemlist") && Array.isArray(node["itemListElement"])) {
       for (const el of node["itemListElement"] as Array<Record<string, unknown>>) {
-        const innerItem = (el["item"] as Record<string, unknown> | undefined) ?? el;
-        const rawUrl = String(innerItem["url"] ?? el["url"] ?? innerItem["@id"] ?? "");
+        const item = el["item"];
+        const innerItem = item && typeof item === "object" ? (item as Record<string, unknown>) : el;
+        const rawUrl =
+          typeof item === "string"
+            ? item
+            : String(innerItem["url"] ?? el["url"] ?? innerItem["@id"] ?? "");
         const resolved = resolveHttpsUrl(rawUrl, baseUrl);
-        if (!resolved) continue;
-        const imgRaw = Array.isArray(innerItem["image"])
-          ? innerItem["image"][0]
-          : innerItem["image"];
-        const imgUrl = typeof imgRaw === "string" ? resolveHttpsUrl(imgRaw, baseUrl) : null;
+        if (!resolved || !isSameSite(resolved, input.pageUrl)) continue;
+        const image = schemaImageUrls(innerItem["image"])[0];
         upsertProduct({
           url: resolved,
           title: String(innerItem["name"] ?? el["name"] ?? ""),
-          imageSrc: imgUrl,
+          imageSrc: image ? resolveHttpsUrl(image, baseUrl) : null,
         });
       }
     }
-    if ((t === "product" || t === "productgroup") && typeof node["url"] === "string") {
+    if (isProductNode(node) && typeof node["url"] === "string") {
       const resolved = resolveHttpsUrl(node["url"], baseUrl);
-      if (resolved) {
-        const imgRaw = Array.isArray(node["image"]) ? node["image"][0] : node["image"];
-        const imgUrl = typeof imgRaw === "string" ? resolveHttpsUrl(imgRaw, baseUrl) : null;
+      if (resolved && isSameSite(resolved, input.pageUrl)) {
+        const image = schemaImageUrls(node["image"])[0];
         const offers = Array.isArray(node["offers"])
           ? (node["offers"][0] as Record<string, unknown>)
           : (node["offers"] as Record<string, unknown> | undefined);
         upsertProduct({
           url: resolved,
           title: String(node["name"] ?? ""),
-          imageSrc: imgUrl,
+          imageSrc: image ? resolveHttpsUrl(image, baseUrl) : null,
           priceCents: offers ? parsePriceToCents(offers["price"]) : null,
         });
       }
     }
   }
 
-  // 2. HTML product card anchors containing images
-  const collectionPathPrefix = baseUrl.pathname.replace(/\/+$/, "").toLowerCase();
-  const anchorRegex = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
-  for (const match of input.html.matchAll(anchorRegex)) {
+  // 2. HTML product cards. Menus and footers link to categories, so they are left out.
+  const knownProducts = new Set((input.sitemapProductUrls ?? []).map(productKey));
+  const pageFolder = pageUrl.pathname
+    .replace(/\/page\/\d+\/?$/i, "")
+    .replace(/\/+$/, "")
+    .replace(/\.html?$/i, "")
+    .toLowerCase();
+  type Card = { url: string; title: string; imageSrc: string | null };
+  const certainCards: Card[] = [];
+  const likelyCards: Card[] = [];
+  const possibleCards: Card[] = [];
+  const body = input.html.replace(/<(nav|footer)\b[\s\S]*?<\/\1>/gi, " ");
+
+  for (const match of body.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)) {
     const attrs = match[1] ?? "";
     const inner = match[2] ?? "";
-    if (!/<img\b/i.test(inner)) continue;
-
-    const hrefMatch = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
-    const rawHref = hrefMatch?.[1] ?? hrefMatch?.[2];
-    if (!rawHref) continue;
-
-    const resolved = resolveHttpsUrl(rawHref, baseUrl);
-    if (!resolved) continue;
+    const rawHref = readAttr(attrs, "href");
+    const resolved = rawHref ? resolveHttpsUrl(rawHref, baseUrl) : null;
+    if (!resolved || !isSameSite(resolved, input.pageUrl)) continue;
+    const key = productKey(resolved);
     const parsed = new URL(resolved);
-    if (parsed.origin !== baseUrl.origin) continue;
-    if (/\/page\/\d+|(?:^|[?&])page=\d+/i.test(resolved)) continue;
+    const classified = classifyCatalogUrl(parsed);
+    const isKnown = knownProducts.has(key);
+    if (!classified && !isKnown) continue;
+    if (key === pageKey || /\/page\/\d+|[?&]paged?=\d+/i.test(resolved)) continue;
 
-    const lowerPath = parsed.pathname.toLowerCase().replace(/\/+$/, "");
-    if (!lowerPath || lowerPath === collectionPathPrefix) continue;
-    const segs = lowerPath.split("/").filter(Boolean);
-    if (segs.length === 0 || NON_CATALOG_SEGMENTS.has(segs[0] ?? "")) continue;
-    // Skip shallow category links when inside a deeper product folder unless it matches a known product prefix
-    const underCollection =
-      collectionPathPrefix &&
-      collectionPathPrefix !== "/" &&
-      lowerPath.startsWith(`${collectionPathPrefix}/`);
-    const looksLikeProductUrl =
-      underCollection ||
-      /\/(?:product|products|item|items|p|dp)\//i.test(lowerPath) ||
-      segs.length >= 2;
-    if (!looksLikeProductUrl && byUrl.size > 0) continue;
+    const path = parsed.pathname.toLowerCase();
+    const isCertain =
+      isKnown ||
+      Boolean(classified?.isCertainProduct) ||
+      (pageFolder !== "" && path.startsWith(`${pageFolder}/`));
 
-    const imgMatch = inner.match(/<img\b[^>]*>/i);
-    let imageSrc: string | null = null;
-    let imgAlt = "";
-    if (imgMatch?.[0]) {
-      const imgTag = imgMatch[0];
-      imgAlt = decodeHtml(readAttr(imgTag, "alt") ?? "").trim();
-      const cand =
-        pickBestSrcsetCandidate(
-          readAttr(imgTag, "srcset") ?? readAttr(imgTag, "data-srcset") ?? "",
-        ) ??
-        readAttr(imgTag, "data-src") ??
-        readAttr(imgTag, "data-lazy-src") ??
-        readAttr(imgTag, "src");
-      if (cand) {
-        const resolvedImg = resolveHttpsUrl(cand, baseUrl);
-        if (resolvedImg && !UI_JUNK_IMAGE_PATTERN.test(resolvedImg)) {
-          imageSrc = resolvedImg;
-        }
-      }
-    }
+    const imgTag = inner.match(/<img\b[^>]*>/i)?.[0];
+    if (!imgTag && !isCertain && !byUrl.has(key)) continue;
+    const foundImage = imgTag ? readBestImageUrl(imgTag, baseUrl) : null;
+    const isJunkImage = Boolean(foundImage && UI_JUNK_IMAGE_PATTERN.test(foundImage));
+    if (isJunkImage && !isCertain) continue;
 
     const headingMatch = inner.match(
       /<(?:h1|h2|h3|h4|strong|span|p)[^>]*>([\s\S]*?)<\/(?:h1|h2|h3|h4|strong|span|p)>/i,
     );
-    const titleCandidate =
-      (headingMatch?.[1] ? stripTags(headingMatch[1]) : "") ||
-      stripTags(inner) ||
-      imgAlt ||
-      decodeHtml(readAttr(attrs, "title") ?? readAttr(attrs, "aria-label") ?? "").trim();
-
-    if (imageSrc || byUrl.has(canonicalUrlKey(resolved))) {
-      upsertProduct({
-        url: resolved,
-        title: titleCandidate,
-        imageSrc,
-      });
-    }
+    const card: Card = {
+      url: resolved,
+      title:
+        (headingMatch?.[1] ? stripTags(headingMatch[1]) : "") ||
+        stripTags(inner) ||
+        decodeHtml((imgTag && readAttr(imgTag, "alt")) || "").trim() ||
+        decodeHtml(readAttr(attrs, "title") ?? readAttr(attrs, "aria-label") ?? "").trim(),
+      imageSrc: isJunkImage ? null : foundImage,
+    };
+    if (isCertain || byUrl.has(key)) certainCards.push(card);
+    else if (classified?.isLikelyProduct) likelyCards.push(card);
+    else possibleCards.push(card);
   }
+
+  // Trust the clearest kind of card the page has, so banners don't slip in beside real products.
+  const cards =
+    certainCards.length > 0 || byUrl.size > 0
+      ? certainCards
+      : likelyCards.length > 0
+        ? likelyCards
+        : possibleCards;
+  for (const card of cards) upsertProduct(card);
 
   // 3. Pagination link detection
-  let nextPageUrl: string | undefined;
-  const nextRelMatch = input.html.match(
-    /<link[^>]*rel\s*=\s*["']next["'][^>]*href\s*=\s*["']([^"']+)["'][^>]*>/i,
-  );
-  if (nextRelMatch?.[1]) {
-    nextPageUrl = resolveHttpsUrl(nextRelMatch[1], baseUrl) ?? undefined;
+  const nextPageUrl = findNextPageUrl(input.html, baseUrl, page);
+  if (byUrl.size > 0) {
+    return {
+      products: Array.from(byUrl.values()),
+      hasMore: Boolean(nextPageUrl),
+      ...(nextPageUrl ? { nextPageUrl } : {}),
+      ...(!nextPageUrl && hasLoadMoreButton(body) ? { hasHiddenProducts: true } : {}),
+    };
   }
-  if (!nextPageUrl) {
-    const nextNum = page + 1;
-    const nextHrefRegex = new RegExp(
-      `href\\s*=\\s*["']([^"']*(?:/page/${nextNum}/?|[?&](?:page|paged)=${nextNum})(?:[&#][^"']*)?)["']`,
-      "i",
-    );
-    const nextMatch = input.html.match(nextHrefRegex);
-    if (nextMatch?.[1]) {
-      nextPageUrl = resolveHttpsUrl(nextMatch[1], baseUrl) ?? undefined;
-    }
-  }
-
-  let products = Array.from(byUrl.values());
-  let hasMore = Boolean(nextPageUrl);
 
   // 4. Fallback to sitemap product URLs when HTML yields none (e.g. client-rendered SPA or sitemap page slicing)
-  if (products.length === 0 && input.sitemapUrls && input.sitemapUrls.length > 0) {
-    const matching = input.sitemapUrls.filter((rawUrl) => {
-      try {
-        const u = new URL(rawUrl);
-        const cls = classifyPathCategory(u.pathname);
-        return cls?.isLikelyProduct && cls.categorySlug === input.collectionHandle;
-      } catch {
-        return false;
-      }
-    });
-    const start = (page - 1) * pageSize;
-    const slice = matching.slice(start, start + pageSize);
-    products = slice.map((prodUrl) => {
-      const parsed = new URL(prodUrl);
-      const slug = parsed.pathname.split("/").filter(Boolean).pop() ?? "product";
-      return {
-        id: canonicalUrlKey(prodUrl),
-        title: titleFromSlug(slug),
-        handle: safeAssetName(slug),
-        url: prodUrl,
-        collectionHandle: input.collectionHandle,
-        images: [],
-      };
-    });
-    hasMore = start + pageSize < matching.length;
-  }
+  return listSitemapProducts({
+    collectionHandle: input.collectionHandle,
+    collectionUrl: input.pageUrl,
+    sitemapUrls: input.sitemapUrls ?? [],
+    ...(input.sitemapProductUrls ? { sitemapProductUrls: input.sitemapProductUrls } : {}),
+    page,
+    ...(input.pageSize ? { pageSize: input.pageSize } : {}),
+  });
+}
 
-  return {
-    products,
-    hasMore,
-    ...(nextPageUrl ? { nextPageUrl } : {}),
-  };
+function hasLoadMoreButton(html: string): boolean {
+  for (const m of html.matchAll(/<(button|a)\b[^>]*>([\s\S]*?)<\/\1>/gi)) {
+    if (
+      /^(?:view|load|show|see) more(?: (?:products|items|results))?$/i.test(stripTags(m[2] ?? ""))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findNextPageUrl(html: string, base: URL, page: number): string | undefined {
+  for (const tag of html.matchAll(/<(?:link|a)\b[^>]*>/gi)) {
+    if (!/\bnext\b/i.test(readAttr(tag[0], "rel") ?? "")) continue;
+    const href = readAttr(tag[0], "href");
+    const resolved = href ? resolveHttpsUrl(href, base) : null;
+    if (resolved) return resolved;
+  }
+  const next = page + 1;
+  const pattern = new RegExp(
+    `(?:/page/${next}/?(?:[?#]|$)|[?&](?:page|paged|p|pg|pageNumber)=${next}(?:[&#]|$))`,
+    "i",
+  );
+  for (const tag of html.matchAll(/<a\b[^>]*>/gi)) {
+    const href = readAttr(tag[0], "href");
+    const resolved = href ? resolveHttpsUrl(href, base) : null;
+    if (resolved && pattern.test(resolved)) return resolved;
+  }
+  return undefined;
+}
+
+function readMetaContents(html: string, name: string): string[] {
+  const found: string[] = [];
+  for (const m of html.matchAll(/<meta\b[^>]*>/gi)) {
+    const prop = readAttr(m[0], "property") ?? readAttr(m[0], "name") ?? "";
+    const content = readAttr(m[0], "content");
+    if (content && prop.toLowerCase() === name) found.push(decodeHtml(content).trim());
+  }
+  return found;
 }
 
 export function extractProductDetailFromHtml(input: {
   html: string;
   productUrl: string;
 }): UniversalProductDetail {
-  const baseUrl = new URL(input.productUrl);
-  const segs = baseUrl.pathname.split("/").filter(Boolean);
-  const rawSlug = segs[segs.length - 1] ?? "product";
+  const pageUrl = new URL(input.productUrl);
+  const baseUrl = getDocumentBase(input.html, pageUrl);
+  const rawSlug = productSlugFromUrl(pageUrl);
   const handle = safeAssetName(rawSlug);
 
   const jsonLdNodes = extractJsonLdObjects(input.html);
-  const productNode = jsonLdNodes.find((node) => {
-    const t = String(node["@type"] ?? "").toLowerCase();
-    return t === "productgroup" || t === "product";
-  });
+  const productNodes = jsonLdNodes.filter(isProductNode);
+  const productNode =
+    productNodes.find((node) => {
+      const url = typeof node["url"] === "string" ? resolveHttpsUrl(node["url"], baseUrl) : null;
+      return url !== null && productKey(url) === productKey(input.productUrl);
+    }) ?? productNodes[0];
 
   const h1Match = input.html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
-  const ogTitleMatch = input.html.match(
-    /<meta[^>]*property\s*=\s*["']og:title["'][^>]*content\s*=\s*["']([^"']+)["'][^>]*>/i,
-  );
   const titleTagMatch = input.html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  const metaDescMatch = input.html.match(
-    /<meta[^>]*name\s*=\s*["']description["'][^>]*content\s*=\s*["']([^"']+)["'][^>]*>/i,
-  );
 
   const title =
     (typeof productNode?.["name"] === "string" && decodeHtml(productNode["name"]).trim()) ||
     (h1Match?.[1] && stripTags(h1Match[1])) ||
-    (ogTitleMatch?.[1] && decodeHtml(ogTitleMatch[1]).trim()) ||
+    readMetaContents(input.html, "og:title")[0] ||
     (titleTagMatch?.[1] && decodeHtml(titleTagMatch[1]).split("|")[0]?.trim()) ||
     titleFromSlug(rawSlug);
 
   const description =
     (typeof productNode?.["description"] === "string" &&
       decodeHtml(productNode["description"]).trim()) ||
-    (metaDescMatch?.[1] && decodeHtml(metaDescMatch[1]).trim()) ||
+    readMetaContents(input.html, "description")[0] ||
     "";
 
   const brandObj = productNode?.["brand"] as Record<string, unknown> | string | undefined;
@@ -1010,7 +1360,7 @@ export function extractProductDetailFromHtml(input: {
       ? brandObj
       : typeof brandObj?.["name"] === "string"
         ? brandObj["name"]
-        : undefined) ?? baseUrl.hostname.replace(/^www\./, "");
+        : undefined) ?? pageUrl.hostname.replace(/^www\./, "");
 
   const sku =
     typeof productNode?.["sku"] === "string"
@@ -1039,8 +1389,13 @@ export function extractProductDetailFromHtml(input: {
   let imageOrder = 0;
 
   const registerImage = (rawCand: string, altText?: string) => {
-    const resolved = resolveHttpsUrl(rawCand, baseUrl);
-    if (!resolved || VIDEO_EXT_PATTERN.test(resolved) || NON_MEDIA_PATH_PATTERN.test(resolved)) {
+    const absolute = resolveHttpsUrl(rawCand, baseUrl);
+    const resolved = absolute ? unwrapResizedImage(absolute) : null;
+    if (
+      !resolved ||
+      VIDEO_EXT_PATTERN.test(resolved) ||
+      NON_MEDIA_PATH_PATTERN.test(new URL(resolved).pathname)
+    ) {
       return;
     }
     if (UI_JUNK_IMAGE_PATTERN.test(resolved)) return;
@@ -1059,21 +1414,44 @@ export function extractProductDetailFromHtml(input: {
     }
   };
 
-  // Deduplicate videos
+  // Deduplicate videos. A video that only plays inside Vimeo or YouTube is kept as a link.
   const videosByKey = new Map<string, { url: string; poster?: string; label: string }>();
-  const registerVideo = (rawCand: string, poster?: string, label = "Product Video") => {
+  const videoLinks = new Set<string>();
+  const registerVideo = (rawCand: string, poster?: string) => {
     const resolved = resolveHttpsUrl(rawCand, baseUrl);
     if (!resolved) return;
+    const hasFile = VIDEO_EXT_PATTERN.test(resolved);
+    if (!hasFile && /(?:vimeo|youtube|youtu)\.(?:com|be)\/|\.m3u8(?:\?|$)/i.test(resolved)) {
+      videoLinks.add(resolved);
+      return;
+    }
     const key = canonicalUrlKey(resolved);
     if (!videosByKey.has(key)) {
       const resolvedPoster = poster ? (resolveHttpsUrl(poster, baseUrl) ?? undefined) : undefined;
       videosByKey.set(key, {
         url: resolved,
         ...(resolvedPoster ? { poster: resolvedPoster } : {}),
-        label: `${label} ${videosByKey.size + 1}`,
+        label: `Product Video ${videosByKey.size + 1}`,
       });
     }
   };
+
+  // Photos inside links to other pages belong to those pages (related products, menus, banners).
+  // A link to a photo file is the store's own "open full size" link, so the full photo is used.
+  const chromeFree = input.html.replace(/<(nav|header|footer)\b[\s\S]*?<\/\1>/gi, " ");
+  const ownContent = chromeFree.replace(
+    /<a\b([^>]*)>([\s\S]*?)<\/a>/gi,
+    (whole: string, attrs: string, inner: string) => {
+      if (!/<img\b/i.test(inner)) return whole;
+      const href = readAttr(attrs, "href");
+      const resolved = href ? resolveHttpsUrl(href, baseUrl) : null;
+      if (!resolved || productKey(resolved) === productKey(input.productUrl)) return whole;
+      if (IMAGE_EXT_PATTERN.test(resolved)) {
+        return `<img data-zoom-image="${resolved.replace(/&/g, "&amp;")}">`;
+      }
+      return " ";
+    },
+  );
 
   // A. Extract JSON-LD images & variants & VideoObject
   const scanSchemaNode = (node: unknown) => {
@@ -1084,96 +1462,91 @@ export function extractProductDetailFromHtml(input: {
     }
     if (typeof node === "object") {
       const rec = node as Record<string, unknown>;
-      if (rec["image"] !== undefined) {
-        const imgs = Array.isArray(rec["image"]) ? rec["image"] : [rec["image"]];
-        for (const item of imgs) {
-          if (typeof item === "string") registerImage(item, title);
-          else if (
-            item &&
-            typeof item === "object" &&
-            typeof (item as Record<string, unknown>)["url"] === "string"
-          ) {
-            registerImage(String((item as Record<string, unknown>)["url"]), title);
-          }
-        }
-      }
-      if (typeof rec["contentUrl"] === "string" && VIDEO_EXT_PATTERN.test(rec["contentUrl"])) {
-        registerVideo(rec["contentUrl"], undefined, "Product Video");
+      for (const image of schemaImageUrls(rec["image"])) registerImage(image, title);
+      const contentUrl = rec["contentUrl"];
+      const embedUrl = rec["embedUrl"];
+      if (typeof contentUrl === "string" && VIDEO_EXT_PATTERN.test(contentUrl)) {
+        registerVideo(contentUrl);
+      } else if (typeof embedUrl === "string") {
+        registerVideo(embedUrl);
       }
       if (Array.isArray(rec["hasVariant"])) scanSchemaNode(rec["hasVariant"]);
       if (rec["video"]) scanSchemaNode(rec["video"]);
     }
   };
-  for (const node of jsonLdNodes) scanSchemaNode(node);
-
-  // B. Extract HTML <video> & <source> tags
-  for (const m of input.html.matchAll(/<video\b[^>]*>/gi)) {
-    const tag = m[0];
-    const src = readAttr(tag, "src") ?? readAttr(tag, "data-src");
-    const poster = readAttr(tag, "poster") ?? undefined;
-    if (src) registerVideo(src, poster, "Product Video");
+  if (productNode) {
+    scanSchemaNode(productNode);
+    scanSchemaNode(jsonLdNodes.filter((node) => schemaTypes(node).includes("videoobject")));
+  } else {
+    scanSchemaNode(jsonLdNodes);
   }
-  for (const m of input.html.matchAll(/<source\b[^>]*>/gi)) {
+
+  // B. Magento keeps its gallery in a script instead of in <img> tags
+  if (/mage\/gallery/i.test(input.html)) {
+    for (const m of input.html.matchAll(/"full"\s*:\s*("(?:[^"\\]|\\.)+")/g)) {
+      try {
+        registerImage(JSON.parse(m[1] ?? '""') as string, title);
+      } catch {
+        // Skip an address the store wrote incorrectly.
+      }
+    }
+  }
+
+  // C. Extract HTML <video> & <source> tags
+  for (const m of ownContent.matchAll(/<video\b[^>]*>/gi)) {
+    const src = readAttr(m[0], "src") ?? readAttr(m[0], "data-src");
+    if (src) registerVideo(src, readAttr(m[0], "poster") ?? undefined);
+  }
+  for (const m of ownContent.matchAll(/<source\b[^>]*>/gi)) {
     const tag = m[0];
     const typeAttr = (readAttr(tag, "type") ?? "").toLowerCase();
     const src = readAttr(tag, "src") ?? readAttr(tag, "data-src");
-    const srcset = readAttr(tag, "srcset") ?? readAttr(tag, "data-srcset");
+    const srcset = readAttr(tag, "data-srcset") ?? readAttr(tag, "srcset");
     if (src && (typeAttr.startsWith("video/") || VIDEO_EXT_PATTERN.test(src))) {
-      registerVideo(src, undefined, "Product Video");
+      registerVideo(src);
     } else if (srcset) {
       const best = pickBestSrcsetCandidate(srcset);
       if (best) registerImage(best, title);
     }
   }
-
-  // C. Extract <meta property="og:video"> / <meta property="og:image">
-  for (const m of input.html.matchAll(/<meta\b[^>]*>/gi)) {
-    const tag = m[0];
-    const prop = (readAttr(tag, "property") ?? readAttr(tag, "name") ?? "").toLowerCase();
-    const content = readAttr(tag, "content");
-    if (!content) continue;
-    if (prop === "og:video" || prop === "og:video:secure_url") {
-      registerVideo(content, undefined, "Product Video");
-    } else if (prop === "og:image" || prop === "og:image:secure_url") {
-      registerImage(content, title);
-    }
+  for (const m of ownContent.matchAll(/\sdata-video(?:-src|-url)?\s*=\s*["']([^"']+)["']/gi)) {
+    if (m[1] && /[/.]/.test(m[1])) registerVideo(m[1]);
   }
 
-  // D. Extract gallery <img> elements (prefer highest srcset width > data-zoom-image > data-large_image > data-src > src)
-  for (const m of input.html.matchAll(/<img\b[^>]*>/gi)) {
-    const tag = m[0];
-    const wAttr = Number.parseInt(readAttr(tag, "width") ?? "", 10);
-    const hAttr = Number.parseInt(readAttr(tag, "height") ?? "", 10);
-    if ((wAttr > 0 && wAttr < 48) || (hAttr > 0 && hAttr < 48)) continue;
+  // D. Extract gallery <img> elements, at the largest size each one offers
+  const scanImages = (html: string) => {
+    for (const m of html.matchAll(/<img\b[^>]*>/gi)) {
+      const tag = m[0];
+      const wAttr = Number.parseInt(readAttr(tag, "width") ?? "", 10);
+      const hAttr = Number.parseInt(readAttr(tag, "height") ?? "", 10);
+      if ((wAttr > 0 && wAttr < 48) || (hAttr > 0 && hAttr < 48)) continue;
+      const best = readBestImageUrl(tag, baseUrl);
+      if (best) registerImage(best, decodeHtml(readAttr(tag, "alt") ?? "").trim() || title);
+    }
+  };
+  scanImages(ownContent);
 
-    const alt = decodeHtml(readAttr(tag, "alt") ?? "").trim() || title;
-    const bestSrcset = pickBestSrcsetCandidate(
-      readAttr(tag, "srcset") ?? readAttr(tag, "data-srcset") ?? "",
-    );
-    const bestCand =
-      bestSrcset ??
-      readAttr(tag, "data-zoom-image") ??
-      readAttr(tag, "data-large_image") ??
-      readAttr(tag, "data-original") ??
-      readAttr(tag, "data-lazy-src") ??
-      readAttr(tag, "data-src") ??
-      readAttr(tag, "src");
-
-    if (bestCand) {
-      const resolved = resolveHttpsUrl(bestCand, baseUrl);
-      if (resolved && IMAGE_EXT_PATTERN.test(resolved) === false && !/\/media\//i.test(resolved)) {
-        // Still allow CDN query-parameter images (e.g. Unsplash, Cloudinary, Imgix)
-        registerImage(bestCand, alt);
-      } else {
-        registerImage(bestCand, alt);
-      }
+  // E. Page-level hints, only used when the page itself showed nothing
+  if (bestImagesByStem.size === 0) {
+    for (const url of readMetaContents(input.html, "og:image")) registerImage(url, title);
+  }
+  if (bestImagesByStem.size === 0) scanImages(chromeFree);
+  for (const url of [
+    ...readMetaContents(input.html, "og:video"),
+    ...readMetaContents(input.html, "og:video:secure_url"),
+  ]) {
+    registerVideo(url);
+  }
+  const plainText = decodeHtml(chromeFree.replace(/\\\//g, "/"));
+  if (videosByKey.size === 0) {
+    for (const m of plainText.matchAll(/https?:\/\/[^\s"'<>\\]+?\.mp4(?:\?[^\s"'<>\\]*)?/gi)) {
+      registerVideo(m[0]);
     }
   }
+  for (const m of plainText.matchAll(VIDEO_PLAYER_PATTERN)) registerVideo(m[0]);
 
   // Derive breadcrumb productType when available
-  const crumbNode = jsonLdNodes.find(
-    (n) => String(n["@type"] ?? "").toLowerCase() === "breadcrumblist",
-  );
+  const crumbNode = jsonLdNodes.find((node) => schemaTypes(node).includes("breadcrumblist"));
   let productType: string | undefined;
   if (crumbNode && Array.isArray(crumbNode["itemListElement"])) {
     const crumbs = crumbNode["itemListElement"] as Array<Record<string, unknown>>;
@@ -1188,7 +1561,7 @@ export function extractProductDetailFromHtml(input: {
     .map(({ url, alt }) => ({ url, ...(alt ? { alt } : {}) }));
 
   return {
-    id: canonicalUrlKey(input.productUrl),
+    id: productKey(input.productUrl),
     title,
     handle,
     url: input.productUrl,
@@ -1200,6 +1573,7 @@ export function extractProductDetailFromHtml(input: {
     ...(priceText ? { priceText } : {}),
     images,
     videos: Array.from(videosByKey.values()),
+    ...(videoLinks.size > 0 ? { videoLinks: Array.from(videoLinks) } : {}),
   };
 }
 
@@ -1256,6 +1630,57 @@ export function getUniversalProductAssets(
   return [...imageAssets, ...videoAssets];
 }
 
+/** An error answered by /api/non-shopify. `refused` means the store turned the app away. */
+class UniversalStoreError extends Error {
+  readonly refused: boolean;
+  constructor(message: string, refused: boolean) {
+    super(message);
+    this.name = "UniversalStoreError";
+    this.refused = refused;
+  }
+}
+
+async function readStoreError(response: Response, fallback: string): Promise<UniversalStoreError> {
+  try {
+    const payload = (await response.json()) as { error?: unknown; refused?: unknown };
+    const message =
+      typeof payload.error === "string" && payload.error.trim() ? payload.error : fallback;
+    return new UniversalStoreError(message, payload.refused === true);
+  } catch {
+    return new UniversalStoreError(fallback, false);
+  }
+}
+
+const crawlDelayByOrigin = new Map<string, number>();
+const nextVisitByOrigin = new Map<string, number>();
+
+/** Waits for the pause that the store's robots.txt asks for between two page visits. */
+async function waitForStoreTurn(origin: string, signal?: AbortSignal): Promise<void> {
+  const delayMs = (crawlDelayByOrigin.get(origin) ?? 0) * 1000;
+  if (delayMs === 0) return;
+  const now = Date.now();
+  const turn = Math.max(now, nextVisitByOrigin.get(origin) ?? 0);
+  nextVisitByOrigin.set(origin, turn + delayMs);
+  if (turn === now) return;
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error("Export cancelled.");
+      err.name = "AbortError";
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, turn - now);
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** Where each category continues, as linked by the store itself. */
+const nextPageUrls = new Map<string, string>();
+
 // Client API callers for /api/non-shopify
 export async function discoverUniversalSite(
   rawUrl: string,
@@ -1271,16 +1696,11 @@ export async function discoverUniversalSite(
     },
   );
   if (!response.ok) {
-    let message = `Website returned HTTP ${response.status}.`;
-    try {
-      const payload = (await response.json()) as { error?: unknown };
-      if (typeof payload.error === "string" && payload.error.trim()) message = payload.error;
-    } catch {
-      // Keep status error
-    }
-    throw new Error(message);
+    throw await readStoreError(response, `Website returned HTTP ${response.status}.`);
   }
-  return (await response.json()) as UniversalDiscoveryPayload;
+  const discovery = (await response.json()) as UniversalDiscoveryPayload;
+  crawlDelayByOrigin.set(discovery.origin, discovery.crawlDelaySeconds ?? 0);
+  return discovery;
 }
 
 export async function fetchUniversalCollectionProducts(
@@ -1289,28 +1709,30 @@ export async function fetchUniversalCollectionProducts(
   page: number,
   signal?: AbortSignal,
 ): Promise<UniversalProductsResponse> {
+  const pageKeyFor = (pageNumber: number) => `${siteOrigin} ${collection.url} ${pageNumber}`;
+  const nextPageUrl = nextPageUrls.get(pageKeyFor(page));
   const query = new URLSearchParams({
     type: "products",
     url: siteOrigin,
     handle: collection.handle,
     collectionUrl: collection.url,
     page: String(page),
+    ...(nextPageUrl ? { pageUrl: nextPageUrl } : {}),
   });
+  // "All Products" comes from the store's sitemap, so its later pages visit nothing.
+  if (page > 1 && collection.handle !== ALL_PRODUCTS_HANDLE) {
+    await waitForStoreTurn(siteOrigin, signal);
+  }
   const response = await fetch(`/api/non-shopify?${query.toString()}`, {
     headers: { Accept: "application/json" },
     ...(signal ? { signal } : {}),
   });
   if (!response.ok) {
-    let message = `Could not load products (HTTP ${response.status}).`;
-    try {
-      const payload = (await response.json()) as { error?: unknown };
-      if (typeof payload.error === "string" && payload.error.trim()) message = payload.error;
-    } catch {
-      // Keep status error
-    }
-    throw new Error(message);
+    throw await readStoreError(response, `Could not load products (HTTP ${response.status}).`);
   }
-  return (await response.json()) as UniversalProductsResponse;
+  const result = (await response.json()) as UniversalProductsResponse;
+  if (result.nextPageUrl) nextPageUrls.set(pageKeyFor(page + 1), result.nextPageUrl);
+  return result;
 }
 
 export async function fetchUniversalProductDetail(
@@ -1326,16 +1748,33 @@ export async function fetchUniversalProductDetail(
     ...(signal ? { signal } : {}),
   });
   if (!response.ok) {
-    let message = `Could not inspect product page (HTTP ${response.status}).`;
-    try {
-      const payload = (await response.json()) as { error?: unknown };
-      if (typeof payload.error === "string" && payload.error.trim()) message = payload.error;
-    } catch {
-      // Keep status error
-    }
-    throw new Error(message);
+    throw await readStoreError(
+      response,
+      `Could not inspect product page (HTTP ${response.status}).`,
+    );
   }
   return (await response.json()) as UniversalProductDetail;
+}
+
+const MAX_REFUSALS_IN_A_ROW = 3;
+
+function listingImages(summary: UniversalProductSummary): UniversalProductDetail["images"] {
+  return summary.images.map(({ src, alt }) => ({ url: src, ...(alt ? { alt } : {}) }));
+}
+
+/** What the category page alone tells about a product, for when its own page can't be read. */
+function detailFromListing(summary: UniversalProductSummary): UniversalProductDetail {
+  return {
+    id: summary.id,
+    title: summary.title,
+    handle: summary.handle,
+    url: summary.url,
+    ...(summary.vendor ? { vendor: summary.vendor } : {}),
+    ...(summary.product_type ? { type: summary.product_type } : {}),
+    ...(summary.priceCents ? { price: summary.priceCents } : {}),
+    images: listingImages(summary),
+    videos: [],
+  };
 }
 
 async function runWithConcurrency<T>(
@@ -1432,19 +1871,54 @@ export async function createUniversalProductsArchive(
 
   const details: Array<UniversalProductDetail | undefined> = new Array(uniqueProducts.length);
   const detailErrors: Array<string | undefined> = new Array(uniqueProducts.length);
+  const failures: string[] = [];
+  const recordFailure = (message: string) => {
+    if (failures.length < 10) failures.push(message);
+  };
   let checked = 0;
+  let refusalsInARow = 0;
+  let refusalMessage = "";
+  const crawlDelaySeconds = crawlDelayByOrigin.get(siteOrigin) ?? 0;
+  const readingLabel =
+    crawlDelaySeconds > 0
+      ? `Reading product pages (this store asks for ${crawlDelaySeconds} seconds between pages)…`
+      : "Reading product pages…";
 
   await runWithConcurrency(
     uniqueProducts,
-    PRODUCT_DETAIL_CONCURRENCY,
+    crawlDelaySeconds > 0 ? 1 : PRODUCT_DETAIL_CONCURRENCY,
     async (summary, idx) => {
       try {
-        details[idx] = await fetchUniversalProductDetail(summary.url, signal);
+        // A store that keeps saying no is left alone instead of being asked for every product.
+        if (refusalsInARow >= MAX_REFUSALS_IN_A_ROW) {
+          throw new UniversalStoreError(refusalMessage, true);
+        }
+        await waitForStoreTurn(siteOrigin, signal);
+        const detail = await fetchUniversalProductDetail(summary.url, signal);
+        refusalsInARow = 0;
+        // The WooCommerce API gives the exact gallery, so nothing else on the page slips in.
+        details[idx] =
+          summary.collectionHandle.startsWith("wc:") && summary.images.length > 0
+            ? { ...detail, images: listingImages(summary) }
+            : detail;
       } catch (cause) {
         if (signal?.aborted || (cause instanceof Error && cause.name === "AbortError")) {
           throw cause;
         }
-        detailErrors[idx] = cause instanceof Error ? cause.message : "Could not read product page.";
+        const message = cause instanceof Error ? cause.message : "Could not read product page.";
+        if (cause instanceof UniversalStoreError && cause.refused) {
+          refusalsInARow += 1;
+          refusalMessage = message;
+        }
+        if (summary.images.length > 0) {
+          // The category page already showed this product, so save what it showed.
+          details[idx] = detailFromListing(summary);
+          recordFailure(
+            `${summary.title}: ${message} Saved ${summary.images.length} photo${summary.images.length === 1 ? "" : "s"} from the category page only.`,
+          );
+        } else {
+          detailErrors[idx] = message;
+        }
       } finally {
         checked += 1;
         onProgress({
@@ -1452,7 +1926,7 @@ export async function createUniversalProductsArchive(
           productCount: uniqueProducts.length,
           asset: 0,
           assetCount: 0,
-          label: "Reading product pages…",
+          label: readingLabel,
           phase: "details",
           filesDownloaded: 0,
           filesTotal: 0,
@@ -1464,7 +1938,8 @@ export async function createUniversalProductsArchive(
     signal,
   );
 
-  let filesTotal = 0;
+  const cover = collection.image?.src;
+  let filesTotal = cover ? 1 : 0;
   for (const detail of details) {
     if (detail) filesTotal += detail.images.length + detail.videos.length;
   }
@@ -1474,7 +1949,6 @@ export async function createUniversalProductsArchive(
   let cleanedImages = 0;
   let adCreativesCreated = 0;
   let bytesDownloaded = 0;
-  const failures: string[] = [];
   const seoRecords: ProductSeoRecord[] = [];
   const adKitRecords: ProductAdKitRecord[] = [];
   const usedFolderNames = new Set<string>();
@@ -1495,9 +1969,7 @@ export async function createUniversalProductsArchive(
     const detail = details[i];
     if (!summary) continue;
     if (!detail) {
-      if (failures.length < 10) {
-        failures.push(`${summary.title}: ${detailErrors[i] ?? "Could not inspect product page."}`);
-      }
+      recordFailure(`${summary.title}: ${detailErrors[i] ?? "Could not inspect product page."}`);
       continue;
     }
 
@@ -1533,7 +2005,13 @@ export async function createUniversalProductsArchive(
       mode: filenameMode,
       seoPrefix: seoFilePrefix,
     });
-    const downloadedImagePaths: string[] = [];
+    const recordedMedia: Array<{
+      path: string;
+      url: string;
+      label: string;
+      kind: "image" | "video";
+      downloaded: boolean;
+    }> = new Array(assets.length);
     let primaryImageSample: { bytes: Uint8Array; contentType: string } | null = null;
 
     await runWithConcurrency(
@@ -1564,9 +2042,10 @@ export async function createUniversalProductsArchive(
             cleanedImages += 1;
           }
 
+          const extension = extensionFor(asset.url, finalContentType);
           const relPath = replacePathExtension(
             asset.path,
-            extensionFor(asset.url, finalContentType),
+            asset.kind === "video" && !VIDEO_EXT_PATTERN.test(`.${extension}`) ? "mp4" : extension,
           );
           zip.file(
             `${productFolder}/${relPath}`,
@@ -1574,22 +2053,31 @@ export async function createUniversalProductsArchive(
             neutralizeDate ? { date: createCurrentZipDate() } : undefined,
           );
           completedFiles += 1;
-          if (asset.kind === "image") {
-            downloadedImagePaths.push(relPath);
-            if (assetIdx === 0 || primaryImageSample === null) {
-              primaryImageSample = { bytes: finalBytes, contentType: finalContentType };
-            }
+          recordedMedia[assetIdx] = {
+            path: relPath,
+            url: asset.url,
+            label: asset.label,
+            kind: asset.kind,
+            downloaded: true,
+          };
+          if (asset.kind === "image" && (assetIdx === 0 || primaryImageSample === null)) {
+            primaryImageSample = { bytes: finalBytes, contentType: finalContentType };
           }
         } catch (cause) {
           if (signal?.aborted || (cause instanceof Error && cause.name === "AbortError")) {
             throw cause;
           }
           skippedFiles += 1;
-          if (failures.length < 10) {
-            failures.push(
-              `${summary.title} (${asset.label}): ${cause instanceof Error ? cause.message : "Download failed."}`,
-            );
-          }
+          recordedMedia[assetIdx] = {
+            path: asset.path,
+            url: asset.url,
+            label: asset.label,
+            kind: asset.kind,
+            downloaded: false,
+          };
+          recordFailure(
+            `${summary.title} (${asset.label}): ${cause instanceof Error ? cause.message : "Download failed."}`,
+          );
         }
         onProgress({
           product: i + 1,
@@ -1606,6 +2094,27 @@ export async function createUniversalProductsArchive(
       },
       signal,
     );
+
+    // Files finish in any order, so read the paths back in gallery order.
+    const downloadedImagePaths = recordedMedia
+      .filter((item) => item?.downloaded && item.kind === "image")
+      .map((item) => item.path);
+
+    const videoLinks = detail.videoLinks ?? [];
+    if (videoLinks.length > 0) {
+      zip.file(
+        `${productFolder}/videos/video-links.txt`,
+        `These videos only play on their own website, so there is no file to save.\n\n${videoLinks.join("\n")}\n`,
+      );
+      skippedFiles += videoLinks.length;
+      recordFailure(
+        `${summary.title}: ${videoLinks.length} video${videoLinks.length === 1 ? " plays" : "s play"} only on another website, so the link is saved in videos/video-links.txt.`,
+      );
+    }
+    if (assets.length === 0 && videoLinks.length === 0) {
+      skippedFiles += 1;
+      recordFailure(`${summary.title}: no downloadable images or videos were found.`);
+    }
 
     if (includeSeoKit) {
       seoRecords.push(
@@ -1706,19 +2215,50 @@ export async function createUniversalProductsArchive(
         `${productFolder}/product.json`,
         JSON.stringify(
           {
+            id: detail.id,
             title: detail.title,
             handle: detail.handle,
-            url: detail.url,
-            vendor: detail.vendor,
+            vendor: detail.vendor ?? null,
+            productType: detail.type ?? summary.product_type ?? null,
+            description: detail.description ?? "",
             sku: detail.sku ?? null,
             priceCents: detail.price ?? null,
-            description: detail.description ?? "",
-            images: detail.images,
-            videos: detail.videos,
+            source: detail.url,
+            media: recordedMedia.filter(Boolean),
+            ...(videoLinks.length > 0 ? { videoLinks } : {}),
           },
           null,
           2,
         ),
+      );
+    }
+  }
+
+  let coverFile: string | null = null;
+  if (cover) {
+    try {
+      const { bytes, contentType } = await fetchMediaBytes(cover, signal, (chunk) => {
+        bytesDownloaded += chunk;
+      });
+      const prepared =
+        stripImageMetadata || imageTransform
+          ? await sanitizeImageBytes(bytes, contentType, imageTransform)
+          : { bytes, mimeType: contentType };
+      if (stripImageMetadata) cleanedImages += 1;
+      const baseName =
+        filenameMode === "seo"
+          ? `${brandSlug}-collection-cover`
+          : filenameMode === "neutral"
+            ? "cover"
+            : "collection-cover";
+      coverFile = `${baseName}.${extensionFor(cover, prepared.mimeType)}`;
+      zip.file(`${collectionFolder}/${coverFile}`, prepared.bytes);
+      completedFiles += 1;
+    } catch (cause) {
+      if (signal?.aborted || (cause instanceof Error && cause.name === "AbortError")) throw cause;
+      skippedFiles += 1;
+      recordFailure(
+        `Collection cover: ${cause instanceof Error ? cause.message : "Download failed."}`,
       );
     }
   }
@@ -1747,6 +2287,24 @@ export async function createUniversalProductsArchive(
       seoRecords
         .map((rec) => `<!-- ${rec.title} -->\n${buildShopifyHeadSnippet(rec, brandCfg)}`)
         .join("\n\n"),
+      zipOpts,
+    );
+    zip.file(
+      `${collectionFolder}/seo-kit/product-schemas.json`,
+      JSON.stringify(
+        seoRecords.map((rec) => ({
+          folder: rec.folder,
+          handle: rec.handle,
+          title: rec.title,
+          metaTitle: rec.metaTitle,
+          metaDescription: rec.metaDescription,
+          targetUrl: rec.targetUrl,
+          images: rec.images,
+          jsonLd: rec.jsonLd,
+        })),
+        null,
+        2,
+      ),
       zipOpts,
     );
   }
@@ -1783,6 +2341,25 @@ export async function createUniversalProductsArchive(
       `${collectionFolder}/ad-growth-kit/whatsapp-vip-concierge-scripts.txt`,
       buildWhatsappConciergeScripts(brandCfg),
       zipOpts,
+    );
+  }
+
+  if (!neutralizeDate) {
+    zip.file(
+      `${collectionFolder}/manifest.json`,
+      JSON.stringify(
+        {
+          collection: { title: collection.title, handle: collection.handle },
+          store: siteOrigin,
+          coverFile,
+          exportedAt: new Date().toISOString(),
+          products: uniqueProducts.map(({ title, handle }) => ({ title, handle })),
+          filesDownloaded: completedFiles,
+          filesSkipped: skippedFiles,
+        },
+        null,
+        2,
+      ),
     );
   }
 

@@ -153,7 +153,10 @@ export async function fetchPublicResource(
         if (!location || redirectCount === MAX_REDIRECTS) {
           throw new Error("Too many redirects from remote host.");
         }
-        currentUrl = assertPublicHttpsUrl(new URL(location, currentUrl).toString());
+        // Some stores still redirect through http://. Ask for the same address over HTTPS instead.
+        currentUrl = assertPublicHttpsUrl(
+          new URL(location, currentUrl).toString().replace(/^http:\/\//i, "https://"),
+        );
         continue;
       }
 

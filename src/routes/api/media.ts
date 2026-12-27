@@ -2,7 +2,13 @@ import { createFileRoute } from "@tanstack/react-router";
 
 import { assertPublicHttpsUrl, fetchPublicResource } from "@/lib/proxy-security";
 
-const ALLOWED_MEDIA_PREFIXES = ["image/", "video/", "application/octet-stream"];
+// "binary/octet-stream" is what storage buckets such as Amazon S3 send by default.
+const ALLOWED_MEDIA_PREFIXES = [
+  "image/",
+  "video/",
+  "application/octet-stream",
+  "binary/octet-stream",
+];
 
 export const Route = createFileRoute("/api/media")({
   server: {
@@ -51,7 +57,8 @@ export const Route = createFileRoute("/api/media")({
             "X-Content-Type-Options": "nosniff",
           });
           const contentLength = upstream.headers.get("content-length");
-          if (contentLength) {
+          // A compressed file is unpacked on the way through, so its stated length no longer fits.
+          if (contentLength && !upstream.headers.get("content-encoding")) {
             headers.set("Content-Length", contentLength);
           }
           const lastModified = upstream.headers.get("last-modified");

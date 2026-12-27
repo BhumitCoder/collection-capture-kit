@@ -281,6 +281,10 @@ function NonShopifyCatalogPage() {
       setHasMore(result.hasMore);
       if (result.products.length === 0) {
         setNotice("No product links were found in this section.");
+      } else if (result.hasHiddenProducts) {
+        setNotice(
+          `This store shows only its first ${result.products.length} products here. The rest are behind a "View More" button that the app can't press. Its smaller categories may be complete.`,
+        );
       }
     } catch (cause) {
       if (controller.signal.aborted || isAbortError(cause)) return;
@@ -606,6 +610,11 @@ function NonShopifyCatalogPage() {
         controller.signal,
         effectiveClean,
       );
+      if (result.files === 0) {
+        setError(`Nothing was downloaded. ${result.failures?.[0] ?? "No photos or videos found."}`);
+        setExportIssues({ count: result.skipped, messages: result.failures ?? [] });
+        return;
+      }
       const firstHandle = selections[0]?.collection.handle ?? "non-shopify";
       const zipName = getArchiveDownloadFilename(firstHandle, effectiveClean);
       let savedNote = "";
