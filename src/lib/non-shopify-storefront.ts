@@ -114,6 +114,8 @@ export type UniversalDiscoveryPayload = {
   initialCollectionHandle?: string | undefined;
   initialProductUrl?: string | undefined;
   directProducts?: UniversalProductSummary[] | undefined;
+  /** Set when the store refused this page, so the list comes from its sitemap alone. */
+  pageRefusal?: string | undefined;
   /** Pause the store's robots.txt asks for between page visits. */
   crawlDelaySeconds?: number | undefined;
 };
@@ -152,9 +154,15 @@ const NON_CATALOG_SEGMENTS = new Set([
   "contact",
   "contact-us",
   "cookies",
+  "contact-request",
   "customer",
+  "customer-reviews",
+  "customer-support",
   "delivery",
   "editorial",
+  "education",
+  "education-guide",
+  "explore",
   "faq",
   "faqs",
   "help",
@@ -180,6 +188,7 @@ const NON_CATALOG_SEGMENTS = new Set([
   "shipping",
   "shipping-returns",
   "sitemap",
+  "store-locator",
   "stories",
   "support",
   "terms",
@@ -884,7 +893,8 @@ export function extractCollectionsFromSiteData(input: {
 
   const addCategory = (url: URL, title: string, source: Group["source"]): Group | null => {
     const classified = classifyCatalogUrl(url);
-    if (!classified) return null;
+    // An address that ends in a bare number is a later page of a list, such as /new-in/3.
+    if (!classified || /\/\d+\/?$/.test(url.pathname)) return null;
     // A deeper category such as /bestseller/rings gets a name of its own.
     const handle = classified.isLikelyProduct
       ? safeAssetName(
@@ -1802,17 +1812,25 @@ async function readStoreError(response: Response, fallback: string): Promise<Uni
   }
 }
 
-const crawlDelayByOrigin = new Map<string, number>();
-const nextVisitByOrigin = new Map<string, number>();
+const crawlDelayByStore = new Map<string, number>();
+const nextVisitByStore = new Map<string, number>();
+
+/** store.com and www.store.com are one store, so they share one pace. */
+function storeKey(origin: string): string {
+  return new URL(origin).hostname.replace(/^www\./, "");
+}
 
 /** How long to leave a store alone after it refuses a page, before asking once more. */
 export const storeVisitRules = { pauseAfterRefusalMs: 15_000 };
 
 /** Notes a page visit, so the next one leaves the pause that the store asks for. */
 function markStoreVisit(origin: string): void {
-  const delayMs = (crawlDelayByOrigin.get(origin) ?? 0) * 1000;
+  const delayMs = (crawlDelayByStore.get(storeKey(origin)) ?? 0) * 1000;
   if (delayMs === 0) return;
-  nextVisitByOrigin.set(origin, Math.max(nextVisitByOrigin.get(origin) ?? 0, Date.now() + delayMs));
+  nextVisitByStore.set(
+    storeKey(origin),
+    Math.max(nextVisitByStore.get(storeKey(origin)) ?? 0, Date.now() + delayMs),
+  );
 }
 
 /** Waits for the pause that the store's robots.txt asks for between two page visits. */
@@ -1821,10 +1839,10 @@ async function waitForStoreTurn(
   signal?: AbortSignal,
   onWait?: (seconds: number) => void,
 ): Promise<void> {
-  const delayMs = (crawlDelayByOrigin.get(origin) ?? 0) * 1000;
+  const delayMs = (crawlDelayByStore.get(storeKey(origin)) ?? 0) * 1000;
   const now = Date.now();
-  const turn = Math.max(now, nextVisitByOrigin.get(origin) ?? 0);
-  if (delayMs > 0) nextVisitByOrigin.set(origin, turn + delayMs);
+  const turn = Math.max(now, nextVisitByStore.get(storeKey(origin)) ?? 0);
+  if (delayMs > 0) nextVisitByStore.set(storeKey(origin), turn + delayMs);
   if (turn === now) return;
   onWait?.(Math.ceil((turn - now) / 1000));
   await new Promise<void>((resolve, reject) => {
@@ -1864,7 +1882,7 @@ export async function discoverUniversalSite(
     throw await readStoreError(response, `Website returned HTTP ${response.status}.`);
   }
   const discovery = (await response.json()) as UniversalDiscoveryPayload;
-  crawlDelayByOrigin.set(discovery.origin, discovery.crawlDelaySeconds ?? 0);
+  crawlDelayByStore.set(storeKey(discovery.origin), discovery.crawlDelaySeconds ?? 0);
   markStoreVisit(discovery.origin);
   return discovery;
 }
@@ -1918,7 +1936,10 @@ export async function fetchUniversalProductDetail(
   } catch (cause) {
     if (!(cause instanceof UniversalStoreError && cause.canRetry)) throw cause;
     const again = Date.now() + storeVisitRules.pauseAfterRefusalMs;
-    nextVisitByOrigin.set(origin, Math.max(nextVisitByOrigin.get(origin) ?? 0, again));
+    nextVisitByStore.set(
+      storeKey(origin),
+      Math.max(nextVisitByStore.get(storeKey(origin)) ?? 0, again),
+    );
     await waitForStoreTurn(origin, signal, (seconds) => onWait?.(seconds, "refused"));
     return requestProductDetail(productUrl, signal);
   }
@@ -2020,7 +2041,7 @@ export async function createUniversalProductsArchive(
   signal?: AbortSignal,
   cleanOptions?: Partial<ArchiveCleanOptions>,
 ): Promise<{ blob: Blob; result: ExportResult }> {
-  const crawlDelaySeconds = crawlDelayByOrigin.get(siteOrigin) ?? 0;
+  const crawlDelaySeconds = crawlDelayByStore.get(storeKey(siteOrigin)) ?? 0;
   const onProgress = (update: ExportProgress) =>
     onProgressRaw({
       ...withComputedProgress(update),

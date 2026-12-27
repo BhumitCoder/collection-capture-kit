@@ -52,7 +52,7 @@ const BOT_CHECK_MAX_CHARS = 30_000;
 
 export type StoreRefusal = {
   message: string;
-  /** The store may answer a later visit. A bot check or a login page will not change by waiting. */
+  /** The store may answer a later visit. A login page will not change by waiting. */
   canRetry: boolean;
 };
 
@@ -79,8 +79,9 @@ export function describeStoreRefusal(page: {
     (page.html.length < BOT_CHECK_MAX_CHARS && BOT_CHECK_MARKUP.test(page.html));
   if (isBotCheck) {
     return {
-      message: "This store doesn't let automatic visitors in, so the app can't download from it.",
-      canRetry: false,
+      message:
+        "The store's protection against automatic visitors stopped the app. Wait a few minutes, then try again. If it keeps happening, this store doesn't allow automatic downloads.",
+      canRetry: true,
     };
   }
   if (page.status === 403) {

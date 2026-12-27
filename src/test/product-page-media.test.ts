@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   createUniversalCollectionsArchive,
+  extractCollectionsFromSiteData,
   extractProductDetailFromHtml,
   fetchUniversalProductDetail,
   getUniversalProductAssets,
@@ -223,5 +224,25 @@ describe("a store that refuses a page now and then", () => {
     const several = await run(["studs", "hoops"]);
     expect(several).toEqual([...several].sort((a, b) => a - b));
     expect(several.at(-1)).toBeGreaterThanOrEqual(99);
+  });
+});
+
+describe("categories read from a sitemap", () => {
+  it("leaves out numbered list pages and guides", () => {
+    const { collections } = extractCollectionsFromSiteData({
+      origin: SITE,
+      targetUrl: `${SITE}/`,
+      html: "",
+      sitemapUrls: [],
+      sitemapProductUrls: [RING_URL],
+      sitemapCategoryUrls: [
+        `${SITE}/curve-collection`,
+        `${SITE}/new-in/3`,
+        `${SITE}/education-guide/find-the-right-metal`,
+        `${SITE}/store-locator`,
+      ],
+      wpCategories: [],
+    });
+    expect(collections.map(({ title }) => title)).toEqual(["All Products", "Curve Collection"]);
   });
 });

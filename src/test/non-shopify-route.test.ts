@@ -209,11 +209,11 @@ describe("non-Shopify download, from address to ZIP", () => {
 
   it("says so plainly when a store turns the app away, and does not try again", async () => {
     await expect(discoverUniversalSite("guarded.example")).rejects.toThrow(
-      /doesn't let automatic visitors in/,
+      /protection against automatic visitors/,
     );
     expect(storeRequests.filter((u) => u === "https://guarded.example/")).toHaveLength(1);
     await expect(discoverUniversalSite("quiet.example")).rejects.toThrow(
-      /doesn't let automatic visitors in/,
+      /protection against automatic visitors/,
     );
   });
 
@@ -253,6 +253,7 @@ describe("non-Shopify download, from address to ZIP", () => {
     );
     expect(result.files).toBe(0);
     expect(result.skipped).toBe(20);
-    expect(storeRequests.length).toBeLessThan(8);
+    // Four pages are open at once, and each may be asked for a second time.
+    expect(storeRequests.length).toBeLessThanOrEqual(8);
   });
 });

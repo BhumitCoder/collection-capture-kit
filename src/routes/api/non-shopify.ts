@@ -297,6 +297,7 @@ export const Route = createFileRoute("/api/non-shopify")({
             initialCollectionHandle: discovery.initialCollectionHandle,
             initialProductUrl: discovery.initialProductUrl,
             ...(directProducts ? { directProducts } : {}),
+            ...(pageRes.refusal ? { pageRefusal: pageRes.refusal.message } : {}),
             ...(sitemaps.crawlDelaySeconds > 0
               ? { crawlDelaySeconds: sitemaps.crawlDelaySeconds }
               : {}),

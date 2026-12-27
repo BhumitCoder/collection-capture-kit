@@ -324,6 +324,11 @@ function NonShopifyCatalogPage() {
         persistNonShopifyUrl(normalized);
         setSiteOrigin(discovery.origin);
         setSiteTitle(discovery.siteTitle);
+        if (discovery.pageRefusal) {
+          setNotice(
+            `${discovery.pageRefusal} For now, this list comes from the store's sitemap only.`,
+          );
+        }
         setEngineLabel(
           discovery.engine === "woocommerce"
             ? "WooCommerce API"
