@@ -44,19 +44,17 @@ import {
   type ExportJobRecord,
 } from "@/lib/export-jobs";
 import {
+  exportChunkedPart,
   pickLocalParentDirectory,
-  saveZipArchiveToDirectory,
   type LocalDirectoryHandle,
 } from "@/lib/folder-download";
 import {
   createCollectionsArchive,
   createProductsArchive,
   DEFAULT_STORE_URL,
-  downloadArchive,
   fetchCollectionProducts,
   fetchCollections,
   fetchProductDetail,
-  getArchiveDownloadFilename,
   getHighResolutionImageUrl,
   getProductAssets,
   getStoreOrigin,
@@ -760,11 +758,19 @@ function Index() {
     pickedDir: LocalDirectoryHandle | null,
   ) => {
     if (selectedProductSelections.length === 0 || exporting || selectingAllProducts) return;
-    const firstSelection = selectedProductSelections[0];
-    if (!firstSelection) return;
+    if (!selectedProductSelections[0]) return;
+    const partNames: string[] = [];
+    let totalExportedBytes = 0;
+    let totalDirFiles = 0;
     const effectiveClean: ArchiveCleanOptions = {
       ...cleanOptions,
       customFolderName,
+      onPartReady: async (part) => {
+        partNames.push(part.filename);
+        totalExportedBytes += part.blob.size || part.bytes;
+        const written = await exportChunkedPart(part, customFolderName, pickedDir);
+        totalDirFiles += written.filesWritten;
+      },
     };
     const controller = new AbortController();
     exportAbortRef.current = controller;
@@ -788,36 +794,34 @@ function Index() {
       bytesDownloaded: 0,
     });
     try {
-      const { blob, result } = await createCollectionsArchive(
+      const { result } = await createCollectionsArchive(
         store,
         selectedProductSelections,
         setProgress,
         controller.signal,
         effectiveClean,
       );
-      const archiveFilename = getArchiveDownloadFilename(
-        selectedProductSelections.length > 1
-          ? "selected-collections"
-          : firstSelection.collection.handle,
-        effectiveClean,
-      );
-      let savedNote = "";
-      if (pickedDir) {
-        const saved = await saveZipArchiveToDirectory(pickedDir, customFolderName, blob);
-        savedNote = ` Saved directly to ${pickedDir.name}/${saved.targetFolderName}/ (${saved.filesWritten} files).`;
-      } else {
-        downloadArchive(blob, archiveFilename);
-      }
+      const savedNote = pickedDir
+        ? ` Saved directly to ${pickedDir.name}/${customFolderName}/ (${totalDirFiles} files).`
+        : partNames.length > 1
+          ? ` Exported ${partNames.length} ZIP parts (${partNames[0]} … ${partNames[partNames.length - 1]}).`
+          : "";
       setNotice(formatExportNotice(result, effectiveClean, "selected") + savedNote);
       setExportIssues({ count: result.skipped, messages: result.failures ?? [] });
       recordExportJob({
-        action: isCleanModeActive(effectiveClean) ? "Clean A–Z Export" : "Media Export ZIP",
+        action: isCleanModeActive(effectiveClean)
+          ? partNames.length > 1
+            ? `Clean A–Z (${partNames.length} parts)`
+            : "Clean A–Z Export"
+          : partNames.length > 1
+            ? `Media Export (${partNames.length} parts)`
+            : "Media Export ZIP",
         target: `${customFolderName}/ (${result.products} product(s))`,
         status: result.skipped > 0 ? "partial" : "succeeded",
         done: result.files,
         failed: result.skipped,
         total: result.files + result.skipped,
-        bytesLabel: formatProgressBytes(blob.size),
+        bytesLabel: formatProgressBytes(totalExportedBytes),
       });
     } catch (cause) {
       if (controller.signal.aborted || isAbortError(cause)) {
@@ -845,9 +849,18 @@ function Index() {
     pickedDir: LocalDirectoryHandle | null,
   ) => {
     if (!activeCollection || exporting || selectingAllProducts || products.length === 0) return;
+    const partNames: string[] = [];
+    let totalExportedBytes = 0;
+    let totalDirFiles = 0;
     const effectiveClean: ArchiveCleanOptions = {
       ...cleanOptions,
       customFolderName,
+      onPartReady: async (part) => {
+        partNames.push(part.filename);
+        totalExportedBytes += part.blob.size || part.bytes;
+        const written = await exportChunkedPart(part, customFolderName, pickedDir);
+        totalDirFiles += written.filesWritten;
+      },
     };
     const controller = new AbortController();
     exportAbortRef.current = controller;
@@ -909,7 +922,7 @@ function Index() {
         setHasMore(false);
       }
 
-      const { blob, result } = await createProductsArchive(
+      const { result } = await createProductsArchive(
         store,
         activeCollection,
         allProducts,
@@ -917,24 +930,27 @@ function Index() {
         controller.signal,
         effectiveClean,
       );
-      const archiveFilename = getArchiveDownloadFilename(activeCollection.handle, effectiveClean);
-      let savedNote = "";
-      if (pickedDir) {
-        const saved = await saveZipArchiveToDirectory(pickedDir, customFolderName, blob);
-        savedNote = ` Saved directly to ${pickedDir.name}/${saved.targetFolderName}/ (${saved.filesWritten} files).`;
-      } else {
-        downloadArchive(blob, archiveFilename);
-      }
+      const savedNote = pickedDir
+        ? ` Saved directly to ${pickedDir.name}/${customFolderName}/ (${totalDirFiles} files).`
+        : partNames.length > 1
+          ? ` Exported ${partNames.length} ZIP parts (${partNames[0]} … ${partNames[partNames.length - 1]}).`
+          : "";
       setNotice(formatExportNotice(result, effectiveClean, "collection") + savedNote);
       setExportIssues({ count: result.skipped, messages: result.failures ?? [] });
       recordExportJob({
-        action: isCleanModeActive(effectiveClean) ? "Clean A–Z Collection" : "Collection Media ZIP",
+        action: isCleanModeActive(effectiveClean)
+          ? partNames.length > 1
+            ? `Clean A–Z (${partNames.length} parts)`
+            : "Clean A–Z Collection"
+          : partNames.length > 1
+            ? `Collection (${partNames.length} parts)`
+            : "Collection Media ZIP",
         target: `${customFolderName}/ (${activeCollection.title})`,
         status: result.skipped > 0 ? "partial" : "succeeded",
         done: result.files,
         failed: result.skipped,
         total: result.files + result.skipped,
-        bytesLabel: formatProgressBytes(blob.size),
+        bytesLabel: formatProgressBytes(totalExportedBytes),
       });
     } catch (cause) {
       if (controller.signal.aborted || isAbortError(cause)) {
@@ -954,9 +970,18 @@ function Index() {
     pickedDir: LocalDirectoryHandle | null,
   ) => {
     if (selectedCollections.length === 0 || exporting || selectingAllProducts) return;
+    const partNames: string[] = [];
+    let totalExportedBytes = 0;
+    let totalDirFiles = 0;
     const effectiveClean: ArchiveCleanOptions = {
       ...cleanOptions,
       customFolderName,
+      onPartReady: async (part) => {
+        partNames.push(part.filename);
+        totalExportedBytes += part.blob.size || part.bytes;
+        const written = await exportChunkedPart(part, customFolderName, pickedDir);
+        totalDirFiles += written.filesWritten;
+      },
     };
     const controller = new AbortController();
     exportAbortRef.current = controller;
@@ -1022,37 +1047,32 @@ function Index() {
         });
       }
 
-      const { blob, result } = await createCollectionsArchive(
+      const { result } = await createCollectionsArchive(
         store,
         selections,
         setProgress,
         controller.signal,
         effectiveClean,
       );
-      const firstHandle = selections[0]?.collection.handle ?? "selected-collections";
-      const archiveFilename = getArchiveDownloadFilename(
-        selections.length > 1 ? "selected-collections" : firstHandle,
-        effectiveClean,
-      );
-      let savedNote = "";
-      if (pickedDir) {
-        const saved = await saveZipArchiveToDirectory(pickedDir, customFolderName, blob);
-        savedNote = ` Saved directly to ${pickedDir.name}/${saved.targetFolderName}/ (${saved.filesWritten} files).`;
-      } else {
-        downloadArchive(blob, archiveFilename);
-      }
+      const savedNote = pickedDir
+        ? ` Saved directly to ${pickedDir.name}/${customFolderName}/ (${totalDirFiles} files).`
+        : partNames.length > 1
+          ? ` Exported ${partNames.length} ZIP parts (${partNames[0]} … ${partNames[partNames.length - 1]}).`
+          : "";
       setNotice(formatExportNotice(result, effectiveClean, "collection") + savedNote);
       setExportIssues({ count: result.skipped, messages: result.failures ?? [] });
       recordExportJob({
         action: isCleanModeActive(effectiveClean)
-          ? "Multi-Collection Clean"
+          ? partNames.length > 1
+            ? `Multi-Collection (${partNames.length} parts)`
+            : "Multi-Collection Clean"
           : "Multi-Collection ZIP",
         target: `${customFolderName}/ (${selections.length} collection(s))`,
         status: result.skipped > 0 ? "partial" : "succeeded",
         done: result.files,
         failed: result.skipped,
         total: result.files + result.skipped,
-        bytesLabel: formatProgressBytes(blob.size),
+        bytesLabel: formatProgressBytes(totalExportedBytes),
       });
     } catch (cause) {
       if (controller.signal.aborted || isAbortError(cause)) {
@@ -1075,9 +1095,18 @@ function Index() {
     pickedDir: LocalDirectoryHandle | null,
   ) => {
     if (!weblinkScan || targetAssets.length === 0 || exporting) return;
+    const partNames: string[] = [];
+    let totalExportedBytes = 0;
+    let totalDirFiles = 0;
     const effectiveClean: ArchiveCleanOptions = {
       ...cleanOptions,
       customFolderName,
+      onPartReady: async (part) => {
+        partNames.push(part.filename);
+        totalExportedBytes += part.blob.size || part.bytes;
+        const written = await exportChunkedPart(part, customFolderName, pickedDir);
+        totalDirFiles += written.filesWritten;
+      },
     };
     const controller = new AbortController();
     exportAbortRef.current = controller;
@@ -1099,20 +1128,18 @@ function Index() {
     });
 
     try {
-      const { blob, result, folderName } = await createWeblinkArchive(
+      const { result, folderName } = await createWeblinkArchive(
         weblinkScan,
         targetAssets,
         setProgress,
         controller.signal,
         effectiveClean,
       );
-      let savedNote = ` (${folderName}.zip -> ${folderName}/)`;
-      if (pickedDir) {
-        const saved = await saveZipArchiveToDirectory(pickedDir, folderName, blob);
-        savedNote = ` · Saved directly to ${pickedDir.name}/${saved.targetFolderName}/ (${saved.filesWritten} files).`;
-      } else {
-        downloadArchive(blob, `${folderName}.zip`);
-      }
+      const savedNote = pickedDir
+        ? ` · Saved directly to ${pickedDir.name}/${folderName}/ (${totalDirFiles} files).`
+        : partNames.length > 1
+          ? ` (${partNames.length} ZIP parts: ${partNames[0]} … ${partNames[partNames.length - 1]})`
+          : ` (${folderName}.zip -> ${folderName}/)`;
       setNotice(
         `Downloaded ${result.files} media file(s) into folder "${folderName}"${
           result.cleanedImages ? ` · ${result.cleanedImages} scrubbed A–Z` : ""
@@ -1120,13 +1147,17 @@ function Index() {
       );
       setExportIssues({ count: result.skipped, messages: result.failures ?? [] });
       recordExportJob({
-        action: isCleanModeActive(effectiveClean) ? "Weblink Clean Export" : "Weblink Media ZIP",
+        action: isCleanModeActive(effectiveClean)
+          ? partNames.length > 1
+            ? `Weblink Clean (${partNames.length} parts)`
+            : "Weblink Clean Export"
+          : "Weblink Media ZIP",
         target: `${folderName}/ (${result.files} files)`,
         status: result.skipped > 0 ? "partial" : "succeeded",
         done: result.files,
         failed: result.skipped,
         total: result.files + result.skipped,
-        bytesLabel: formatProgressBytes(blob.size),
+        bytesLabel: formatProgressBytes(totalExportedBytes),
       });
     } catch (cause) {
       if (controller.signal.aborted || isAbortError(cause)) {

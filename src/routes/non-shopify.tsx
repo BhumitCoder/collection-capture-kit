@@ -46,8 +46,8 @@ import {
   type ExportJobRecord,
 } from "@/lib/export-jobs";
 import {
+  exportChunkedPart,
   pickLocalParentDirectory,
-  saveZipArchiveToDirectory,
   type LocalDirectoryHandle,
 } from "@/lib/folder-download";
 import {
@@ -63,8 +63,6 @@ import {
   type UniversalProductSummary,
 } from "@/lib/non-shopify-storefront";
 import {
-  downloadArchive,
-  getArchiveDownloadFilename,
   sanitizeDownloadFolderName,
   type ArchiveCleanOptions,
   type ExportProgress,
@@ -618,9 +616,18 @@ function NonShopifyCatalogPage() {
     customFolderName: string,
     pickedDir: LocalDirectoryHandle | null,
   ) => {
+    const partNames: string[] = [];
+    let totalExportedBytes = 0;
+    let totalDirFiles = 0;
     const effectiveClean: ArchiveCleanOptions = {
       ...cleanOptions,
       customFolderName,
+      onPartReady: async (part) => {
+        partNames.push(part.filename);
+        totalExportedBytes += part.blob.size || part.bytes;
+        const written = await exportChunkedPart(part, customFolderName, pickedDir);
+        totalDirFiles += written.filesWritten;
+      },
     };
     const controller = new AbortController();
     exportAbortRef.current = controller;
@@ -630,7 +637,7 @@ function NonShopifyCatalogPage() {
     setExportIssues(null);
 
     try {
-      const { blob, result } = await createUniversalCollectionsArchive(
+      const { result } = await createUniversalCollectionsArchive(
         siteOrigin,
         selections,
         setProgress,
@@ -642,27 +649,25 @@ function NonShopifyCatalogPage() {
         setExportIssues({ count: result.skipped, messages: result.failures ?? [] });
         return;
       }
-      const firstHandle = selections[0]?.collection.handle ?? "non-shopify";
-      const zipName = getArchiveDownloadFilename(firstHandle, effectiveClean);
-      let savedNote = "";
-      if (pickedDir) {
-        const saved = await saveZipArchiveToDirectory(pickedDir, customFolderName, blob);
-        savedNote = ` Saved directly to ${pickedDir.name}/${saved.targetFolderName}/ (${saved.filesWritten} files).`;
-      } else {
-        downloadArchive(blob, zipName);
-      }
+      const savedNote = pickedDir
+        ? ` Saved directly to ${pickedDir.name}/${customFolderName}/ (${totalDirFiles} files).`
+        : partNames.length > 1
+          ? ` Exported ${partNames.length} ZIP parts (${partNames[0]} … ${partNames[partNames.length - 1]}).`
+          : "";
       setNotice(formatExportNotice(result, effectiveClean, scope) + savedNote);
       setExportIssues({ count: result.skipped, messages: result.failures ?? [] });
       recordExportJob({
         action: isCleanModeActive(effectiveClean)
-          ? "Non-Shopify Clean ZIP"
+          ? partNames.length > 1
+            ? `Non-Shopify (${partNames.length} parts)`
+            : "Non-Shopify Clean ZIP"
           : "Non-Shopify Media ZIP",
         target: `${customFolderName}/ (${result.products} items)`,
         status: result.skipped > 0 ? "partial" : "succeeded",
         done: result.files,
         failed: result.skipped,
         total: result.files + result.skipped,
-        bytesLabel: formatProgressBytes(blob.size),
+        bytesLabel: formatProgressBytes(totalExportedBytes),
       });
     } catch (cause) {
       if (controller.signal.aborted || isAbortError(cause)) {

@@ -117,7 +117,8 @@ export function FolderNameModal({
                 Folder inside export: <code>{safeFolder}/</code>
               </span>
               <span>
-                Archive filename: <code>{safeFolder}.zip</code>
+                Archive filename: <code>{safeFolder}.zip</code> (auto-splits into{" "}
+                <code>{safeFolder}-part-01.zip</code>… if over 550 MB)
               </span>
             </div>
           )}

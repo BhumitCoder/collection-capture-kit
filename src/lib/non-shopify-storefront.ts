@@ -1,5 +1,4 @@
-import type JSZip from "jszip";
-
+import { ChunkedZipWriter, type ChunkedZipPart } from "@/lib/chunked-zip";
 import {
   buildAdLaunchPlaybook,
   buildGoogleAdsCsv,
@@ -41,9 +40,9 @@ import {
   wordOverlap,
 } from "@/lib/product-page-media";
 import {
-  createCurrentZipDate,
   extensionFor,
   fetchMediaBytes,
+  getArchiveDownloadFilename,
   replacePathExtension,
   resolveFilenameMode,
   safeAssetName,
@@ -2033,6 +2032,15 @@ function archivePercentDone(progress: ExportProgress, readsSlowly: boolean): num
   return Math.round(readingShare * ratio(progress.product, progress.productCount));
 }
 
+async function writeUniversalEntry(
+  writer: ChunkedZipWriter,
+  path: string,
+  content: string | Uint8Array,
+): Promise<void> {
+  const bytes = typeof content === "string" ? new TextEncoder().encode(content) : content;
+  await writer.addFile(path, bytes);
+}
+
 export async function createUniversalProductsArchive(
   siteOrigin: string,
   collection: UniversalCollection,
@@ -2040,6 +2048,7 @@ export async function createUniversalProductsArchive(
   onProgressRaw: (progress: ExportProgress) => void,
   signal?: AbortSignal,
   cleanOptions?: Partial<ArchiveCleanOptions>,
+  sharedTarget?: { writer: ChunkedZipWriter; collectionFolderOverride: string },
 ): Promise<{ blob: Blob; result: ExportResult }> {
   const crawlDelaySeconds = crawlDelayByStore.get(storeKey(siteOrigin)) ?? 0;
   const onProgress = (update: ExportProgress) =>
@@ -2062,6 +2071,7 @@ export async function createUniversalProductsArchive(
     ? sanitizeDownloadFolderName(cleanOptions.customFolderName, "studio-export")
     : undefined;
   const collectionFolder =
+    sharedTarget?.collectionFolderOverride ??
     customFolder ??
     (filenameMode === "seo"
       ? brandSlug
@@ -2081,9 +2091,6 @@ export async function createUniversalProductsArchive(
           frameMode: cleanOptions.frameMode ?? "original",
         }
       : undefined;
-
-  const { default: JSZip } = await import("jszip");
-  const zip: JSZip = new JSZip();
 
   const uniqueProducts: UniversalProductSummary[] = [];
   const seenUrls = new Set<string>();
@@ -2195,6 +2202,30 @@ export async function createUniversalProductsArchive(
   let bytesDownloaded = 0;
   const seoRecords: ProductSeoRecord[] = [];
   const adKitRecords: ProductAdKitRecord[] = [];
+  const writer =
+    sharedTarget?.writer ??
+    new ChunkedZipWriter({
+      baseZipName: getArchiveDownloadFilename(collection.handle, cleanOptions),
+      maxPartBytes: cleanOptions?.maxPartBytes,
+      neutralizeTimestamps: neutralizeDate,
+      emptyComment: neutralizeDate,
+      onPartReady: cleanOptions?.onPartReady,
+      onArchiveProgress: (pct) => {
+        onProgress({
+          product: uniqueProducts.length,
+          productCount: uniqueProducts.length,
+          asset: pct,
+          assetCount: 100,
+          label: `Creating ${collectionFolder} ZIP`,
+          phase: "archive",
+          filesDownloaded: completedFiles,
+          filesTotal,
+          filesSkipped: skippedFiles,
+          bytesDownloaded,
+          archivePercent: pct,
+        });
+      },
+    });
   const usedFolderNames = new Set<string>();
   const reserveSlug = (base: string): string => {
     let candidate = base || "item";
@@ -2291,11 +2322,7 @@ export async function createUniversalProductsArchive(
             asset.path,
             asset.kind === "video" && !VIDEO_EXT_PATTERN.test(`.${extension}`) ? "mp4" : extension,
           );
-          zip.file(
-            `${productFolder}/${relPath}`,
-            finalBytes,
-            neutralizeDate ? { date: createCurrentZipDate() } : undefined,
-          );
+          await writeUniversalEntry(writer, `${productFolder}/${relPath}`, finalBytes);
           completedFiles += 1;
           recordedMedia[assetIdx] = {
             path: relPath,
@@ -2346,7 +2373,8 @@ export async function createUniversalProductsArchive(
 
     const videoLinks = detail.videoLinks ?? [];
     if (videoLinks.length > 0) {
-      zip.file(
+      await writeUniversalEntry(
+        writer,
         `${productFolder}/videos/video-links.txt`,
         `These videos only play on their own website, so there is no file to save.\n\n${videoLinks.join("\n")}\n`,
       );
@@ -2383,7 +2411,6 @@ export async function createUniversalProductsArchive(
         detail.description,
       );
       const creativeSubline = formatCreativeSubline(attributes);
-      const zipOpts = neutralizeDate ? { date: createCurrentZipDate() } : undefined;
       let metaFeedRel = "";
       let pinterestRel = "";
       let storyRel = "";
@@ -2400,7 +2427,7 @@ export async function createUniversalProductsArchive(
         });
         if (feedCard) {
           const rel = `ad-creatives/${baseName}-meta-feed-4x5.${extensionFor("", feedCard.mimeType)}`;
-          zip.file(`${productFolder}/${rel}`, feedCard.bytes, zipOpts);
+          await writeUniversalEntry(writer, `${productFolder}/${rel}`, feedCard.bytes);
           metaFeedRel = `${folderRel}/${rel}`;
           adCreativesCreated += 1;
         }
@@ -2414,7 +2441,7 @@ export async function createUniversalProductsArchive(
         });
         if (pinCard) {
           const rel = `ad-creatives/${baseName}-pinterest-2x3.${extensionFor("", pinCard.mimeType)}`;
-          zip.file(`${productFolder}/${rel}`, pinCard.bytes, zipOpts);
+          await writeUniversalEntry(writer, `${productFolder}/${rel}`, pinCard.bytes);
           pinterestRel = `${folderRel}/${rel}`;
           adCreativesCreated += 1;
         }
@@ -2428,7 +2455,7 @@ export async function createUniversalProductsArchive(
         });
         if (storyCard) {
           const rel = `ad-creatives/${baseName}-story-9x16.${extensionFor("", storyCard.mimeType)}`;
-          zip.file(`${productFolder}/${rel}`, storyCard.bytes, zipOpts);
+          await writeUniversalEntry(writer, `${productFolder}/${rel}`, storyCard.bytes);
           storyRel = `${folderRel}/${rel}`;
           adCreativesCreated += 1;
         }
@@ -2454,8 +2481,9 @@ export async function createUniversalProductsArchive(
       );
     }
 
-    if (!neutralizeDate) {
-      zip.file(
+    if (!neutralizeDate && completedFiles > 0) {
+      await writeUniversalEntry(
+        writer,
         `${productFolder}/product.json`,
         JSON.stringify(
           {
@@ -2496,7 +2524,7 @@ export async function createUniversalProductsArchive(
             ? "cover"
             : "collection-cover";
       coverFile = `${baseName}.${extensionFor(cover, prepared.mimeType)}`;
-      zip.file(`${collectionFolder}/${coverFile}`, prepared.bytes);
+      await writeUniversalEntry(writer, `${collectionFolder}/${coverFile}`, prepared.bytes);
       completedFiles += 1;
     } catch (cause) {
       if (signal?.aborted || (cause instanceof Error && cause.name === "AbortError")) throw cause;
@@ -2508,32 +2536,36 @@ export async function createUniversalProductsArchive(
   }
 
   if (includeSeoKit && seoRecords.length > 0) {
-    const zipOpts = neutralizeDate ? { date: createCurrentZipDate() } : undefined;
     const brandCfg = { brandName, brandDomain };
-    zip.file(`${collectionFolder}/seo-kit/seo-import.csv`, buildSeoKitCsv(seoRecords), zipOpts);
-    zip.file(
+    await writeUniversalEntry(
+      writer,
+      `${collectionFolder}/seo-kit/seo-import.csv`,
+      buildSeoKitCsv(seoRecords),
+    );
+    await writeUniversalEntry(
+      writer,
       `${collectionFolder}/seo-kit/image-sitemap.xml`,
       buildImageSitemapXml(seoRecords, brandCfg),
-      zipOpts,
     );
-    zip.file(
+    await writeUniversalEntry(
+      writer,
       `${collectionFolder}/seo-kit/google-merchant-feed.tsv`,
       buildGoogleMerchantFeedTsv(seoRecords, brandCfg),
-      zipOpts,
     );
-    zip.file(
+    await writeUniversalEntry(
+      writer,
       `${collectionFolder}/seo-kit/indexnow-payload.json`,
       buildIndexNowPayload(seoRecords, brandCfg),
-      zipOpts,
     );
-    zip.file(
+    await writeUniversalEntry(
+      writer,
       `${collectionFolder}/seo-kit/shopify-head-snippets.html`,
       seoRecords
         .map((rec) => `<!-- ${rec.title} -->\n${buildShopifyHeadSnippet(rec, brandCfg)}`)
         .join("\n\n"),
-      zipOpts,
     );
-    zip.file(
+    await writeUniversalEntry(
+      writer,
       `${collectionFolder}/seo-kit/product-schemas.json`,
       JSON.stringify(
         seoRecords.map((rec) => ({
@@ -2549,47 +2581,46 @@ export async function createUniversalProductsArchive(
         null,
         2,
       ),
-      zipOpts,
     );
   }
 
   if (includeAdGrowthKit && adKitRecords.length > 0) {
-    const zipOpts = neutralizeDate ? { date: createCurrentZipDate() } : undefined;
     const brandCfg = { brandName, brandDomain };
-    zip.file(
+    await writeUniversalEntry(
+      writer,
       `${collectionFolder}/ad-growth-kit/START-HERE-AD-PLAYBOOK.md`,
       buildAdLaunchPlaybook(brandCfg, adKitRecords.length),
-      zipOpts,
     );
-    zip.file(
+    await writeUniversalEntry(
+      writer,
       `${collectionFolder}/ad-growth-kit/meta-instagram-ads.csv`,
       buildMetaAdsCsv(adKitRecords),
-      zipOpts,
     );
-    zip.file(
+    await writeUniversalEntry(
+      writer,
       `${collectionFolder}/ad-growth-kit/viral-reels-pinterest-kit.csv`,
       buildViralSocialCsv(adKitRecords),
-      zipOpts,
     );
-    zip.file(
+    await writeUniversalEntry(
+      writer,
       `${collectionFolder}/ad-growth-kit/google-ads-keywords.csv`,
       buildGoogleAdsCsv(adKitRecords),
-      zipOpts,
     );
-    zip.file(
+    await writeUniversalEntry(
+      writer,
       `${collectionFolder}/ad-growth-kit/google-ads-negative-keywords.txt`,
       buildNegativeKeywordsText(),
-      zipOpts,
     );
-    zip.file(
+    await writeUniversalEntry(
+      writer,
       `${collectionFolder}/ad-growth-kit/whatsapp-vip-concierge-scripts.txt`,
       buildWhatsappConciergeScripts(brandCfg),
-      zipOpts,
     );
   }
 
-  if (!neutralizeDate) {
-    zip.file(
+  if (!neutralizeDate && completedFiles > 0) {
+    await writeUniversalEntry(
+      writer,
       `${collectionFolder}/manifest.json`,
       JSON.stringify(
         {
@@ -2607,52 +2638,36 @@ export async function createUniversalProductsArchive(
     );
   }
 
-  if (neutralizeDate) {
-    const nowDate = createCurrentZipDate();
-    for (const entry of Object.values(zip.files)) {
-      entry.date = nowDate;
-    }
+  let finalBlob = new Blob([]);
+  let finalParts: ChunkedZipPart[] | undefined;
+  let finalPartCount: number | undefined;
+  if (!sharedTarget) {
+    onProgress({
+      product: uniqueProducts.length,
+      productCount: uniqueProducts.length,
+      asset: 0,
+      assetCount: 100,
+      label: `Creating ${collectionFolder}.zip`,
+      phase: "archive",
+      filesDownloaded: completedFiles,
+      filesTotal,
+      filesSkipped: skippedFiles,
+      bytesDownloaded,
+      archivePercent: 0,
+    });
+    const finalized = await writer.finalize();
+    finalBlob = finalized.firstBlob;
+    finalParts = finalized.parts;
+    finalPartCount = finalized.partCount;
   }
 
-  onProgress({
-    product: uniqueProducts.length,
-    productCount: uniqueProducts.length,
-    asset: 0,
-    assetCount: 100,
-    label: `Creating ${collectionFolder}.zip`,
-    phase: "archive",
-    filesDownloaded: completedFiles,
-    filesTotal,
-    filesSkipped: skippedFiles,
-    bytesDownloaded,
-    archivePercent: 0,
-  });
-
-  const blob = await zip.generateAsync(
-    {
-      type: "blob",
-      compression: "STORE",
-      ...(neutralizeDate ? { comment: "" } : {}),
-    },
-    (meta) => {
-      onProgress({
-        product: uniqueProducts.length,
-        productCount: uniqueProducts.length,
-        asset: Math.round(meta.percent),
-        assetCount: 100,
-        label: `Creating ${collectionFolder}.zip`,
-        phase: "archive",
-        filesDownloaded: completedFiles,
-        filesTotal,
-        filesSkipped: skippedFiles,
-        bytesDownloaded,
-        archivePercent: Math.round(meta.percent),
-      });
-    },
-  );
+  const multiPartMeta =
+    finalParts && finalPartCount !== undefined && finalPartCount > 1
+      ? { parts: finalParts, partCount: finalPartCount }
+      : {};
 
   return {
-    blob,
+    blob: finalBlob,
     result: {
       files: completedFiles,
       skipped: skippedFiles,
@@ -2661,6 +2676,7 @@ export async function createUniversalProductsArchive(
       ...(stripImageMetadata ? { cleanedImages } : {}),
       ...(includeSeoKit ? { seoKitIncluded: seoRecords.length > 0 } : {}),
       ...(includeAdGrowthKit ? { adKitIncluded: adKitRecords.length > 0, adCreativesCreated } : {}),
+      ...multiPartMeta,
     },
   };
 }
@@ -2687,8 +2703,6 @@ export async function createUniversalCollectionsArchive(
     );
   }
 
-  const { default: JSZip } = await import("jszip");
-  const combinedZip = new JSZip();
   const customRoot = cleanOptions?.customFolderName?.trim()
     ? sanitizeDownloadFolderName(cleanOptions.customFolderName, "studio-export")
     : null;
@@ -2705,13 +2719,43 @@ export async function createUniversalCollectionsArchive(
   let adCreativesCreated = 0;
   const failures: string[] = [];
 
+  let highestPercent = 0;
+
+  const combinedWriter = new ChunkedZipWriter({
+    baseZipName: getArchiveDownloadFilename("non-shopify-collections", cleanOptions),
+    maxPartBytes: cleanOptions?.maxPartBytes,
+    neutralizeTimestamps: cleanOptions?.removeSourceFootprint,
+    emptyComment: cleanOptions?.removeSourceFootprint,
+    onPartReady: cleanOptions?.onPartReady,
+    onArchiveProgress: (pct) => {
+      const nextPercent = Math.max(highestPercent, Math.min(100, 95 + Math.round(pct / 20)));
+      highestPercent = nextPercent;
+      onProgressRaw({
+        ...withComputedProgress({
+          product: totalProducts,
+          productCount: totalProducts,
+          asset: pct,
+          assetCount: 100,
+          label: "Combining category folders",
+          phase: "archive",
+          filesDownloaded: doneFiles,
+          filesSkipped: skippedFiles,
+          bytesDownloaded,
+          archivePercent: pct,
+        }),
+        percent: nextPercent,
+      });
+    },
+  });
+
   for (const [idx, selection] of validSelections.entries()) {
-    const colOpts: Partial<ArchiveCleanOptions> = {
-      ...cleanOptions,
-      customFolderName: undefined,
-    };
+    const colSubfolder = cleanOptions?.removeSourceFootprint
+      ? `collection-${String(idx + 1).padStart(padWidth, "0")}`
+      : safeAssetName(selection.collection.handle);
+    const targetPrefix = customRoot ? `${customRoot}/${colSubfolder}` : colSubfolder;
+
     let localBytes = 0;
-    const { blob, result } = await createUniversalProductsArchive(
+    const { result } = await createUniversalProductsArchive(
       siteOrigin,
       selection.collection,
       selection.products,
@@ -2730,34 +2774,21 @@ export async function createUniversalCollectionsArchive(
           bytesDownloaded: bytesDownloaded + localBytes,
         };
         const productsDone = doneProducts + ((u.percent ?? 0) / 100) * selection.products.length;
+        const nextPercent = Math.max(
+          highestPercent,
+          Math.min(95, Math.round((productsDone / totalProducts) * 95)),
+        );
+        highestPercent = nextPercent;
         onProgressRaw({
           ...withComputedProgress(update),
-          percent: Math.min(99, Math.round((productsDone / totalProducts) * 100)),
+          percent: nextPercent,
         });
       },
       signal,
-      colOpts,
+      cleanOptions,
+      { writer: combinedWriter, collectionFolderOverride: targetPrefix },
     );
     bytesDownloaded += localBytes;
-    const { default: InnerZip } = await import("jszip");
-    const loaded = await InnerZip.loadAsync(blob);
-    const colSubfolder = cleanOptions?.removeSourceFootprint
-      ? `collection-${String(idx + 1).padStart(padWidth, "0")}`
-      : safeAssetName(selection.collection.handle);
-    const targetPrefix = customRoot ? `${customRoot}/${colSubfolder}` : colSubfolder;
-
-    for (const entry of Object.values(loaded.files)) {
-      if (entry.dir) continue;
-      const parts = entry.name.split("/");
-      const rel = parts.length > 1 ? parts.slice(1).join("/") : entry.name;
-      combinedZip.file(
-        `${targetPrefix}/${rel}`,
-        await entry.async("uint8array"),
-        cleanOptions?.removeSourceFootprint
-          ? { date: createCurrentZipDate() }
-          : { date: entry.date },
-      );
-    }
 
     doneProducts += result.products;
     doneFiles += result.files;
@@ -2771,18 +2802,16 @@ export async function createUniversalCollectionsArchive(
     }
   }
 
-  const finalBlob = await combinedZip.generateAsync({
-    type: "blob",
-    compression: "STORE",
-    ...(cleanOptions?.removeSourceFootprint ? { comment: "" } : {}),
-  });
+  const finalized = await combinedWriter.finalize();
 
   return {
-    blob: finalBlob,
+    blob: finalized.firstBlob,
     result: {
       files: doneFiles,
       skipped: skippedFiles,
       products: doneProducts,
+      parts: finalized.parts,
+      partCount: finalized.partCount,
       ...(failures.length > 0 ? { failures } : {}),
       ...(cleanOptions?.stripImageMetadata ? { cleanedImages } : {}),
       ...(seoKitIncluded ? { seoKitIncluded } : {}),

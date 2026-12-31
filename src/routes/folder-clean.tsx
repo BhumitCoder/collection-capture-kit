@@ -18,6 +18,7 @@ import { AppShell } from "@/components/app-shell";
 import { FolderNameModal, type FolderNameConfirmPayload } from "@/components/folder-name-modal";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { downloadArchivePart } from "@/lib/chunked-zip";
 import { recordExportJob } from "@/lib/export-jobs";
 import {
   pickLocalParentDirectory,
@@ -34,7 +35,7 @@ import {
   type TreeFileItem,
 } from "@/lib/folder-cleaner";
 import { formatBytes, type ImageFrameMode, type ImageOutputFormat } from "@/lib/image-forensics";
-import { downloadArchive, sanitizeDownloadFolderName } from "@/lib/shopify-storefront";
+import { sanitizeDownloadFolderName } from "@/lib/shopify-storefront";
 
 export const Route = createFileRoute("/folder-clean")({
   head: () => ({
@@ -230,9 +231,33 @@ function FolderCleanPage() {
     setProgress(startProgress);
 
     try {
+      const partFilenames: string[] = [];
+      let totalFilesWrittenToDir = 0;
+
       const effectiveOptions: FolderCleanOptions = {
         ...options,
         customRootFolder: folderName,
+        onPartReady: async (part) => {
+          partFilenames.push(part.filename);
+          if (pickedDir) {
+            if (part.isRawSingleFile) {
+              const handle = await pickedDir.getDirectoryHandle(folderName, { create: true });
+              const fh = await handle.getFileHandle(part.filename, { create: true });
+              const writable = await fh.createWritable();
+              try {
+                await writable.write(part.blob);
+              } finally {
+                await writable.close();
+              }
+              totalFilesWrittenToDir += 1;
+            } else {
+              const saved = await saveZipArchiveToDirectory(pickedDir, folderName, part.blob);
+              totalFilesWrittenToDir += saved.filesWritten;
+            }
+          } else {
+            await downloadArchivePart(part.blob, part.filename);
+          }
+        },
       };
       const result = await cleanFolderTreeToZip(
         items,
@@ -248,18 +273,11 @@ function FolderCleanPage() {
         controller.signal,
       );
 
-      const zipFilename = `${result.rootFolderName}.zip`;
-      let savedLocationNote = zipFilename;
-      if (pickedDir) {
-        const saved = await saveZipArchiveToDirectory(
-          pickedDir,
-          result.rootFolderName,
-          result.blob,
-        );
-        savedLocationNote = `${pickedDir.name}/${saved.targetFolderName}/ (${saved.filesWritten} files)`;
-      } else {
-        downloadArchive(result.blob, zipFilename);
-      }
+      const savedLocationNote = pickedDir
+        ? `${pickedDir.name}/${result.rootFolderName}/ (${totalFilesWrittenToDir} files)`
+        : partFilenames.length > 1
+          ? `${partFilenames.length} ZIP parts (${partFilenames[0]} … ${partFilenames[partFilenames.length - 1]})`
+          : partFilenames[0] || `${result.rootFolderName}.zip`;
 
       const savedBytes = Math.max(0, result.bytesBefore - result.bytesAfter);
       setNotice(
@@ -268,7 +286,10 @@ function FolderCleanPage() {
         }${savedBytes > 0 ? ` · Saved ${formatBytes(savedBytes)}` : ""}.`,
       );
       recordExportJob({
-        action: "Folder Tree Clean ZIP",
+        action:
+          result.partCount > 1
+            ? `Folder Tree Clean (${result.partCount} parts)`
+            : "Folder Tree Clean ZIP",
         target: `${result.foldersCount} folders (${savedLocationNote})`,
         status: result.skippedFiles > 0 ? "partial" : "succeeded",
         done: result.cleanedImages + result.copiedOther,

@@ -1,3 +1,4 @@
+import { ChunkedZipWriter, type ChunkedZipPart } from "@/lib/chunked-zip";
 import {
   injectCleanBrandOwnership,
   sanitizeImageBytes,
@@ -347,14 +348,17 @@ export async function createWeblinkArchive(
   onProgressRaw: (progress: ExportProgress) => void,
   signal?: AbortSignal,
   cleanOptions?: Partial<ArchiveCleanOptions>,
-): Promise<{ blob: Blob; result: ExportResult; folderName: string }> {
+): Promise<{
+  blob: Blob;
+  parts: ChunkedZipPart[];
+  partCount: number;
+  result: ExportResult;
+  folderName: string;
+}> {
   const onProgress = (update: ExportProgress) => onProgressRaw(withComputedProgress(update));
   if (selectedAssets.length === 0) {
     throw new Error("Select at least one image or video to download.");
   }
-
-  const { default: JSZip } = await import("jszip");
-  const zip = new JSZip();
 
   const filenameMode = resolveFilenameMode(cleanOptions);
   const brandName = normalizeBrandName(cleanOptions?.brandName ?? "");
@@ -363,6 +367,35 @@ export async function createWeblinkArchive(
     cleanOptions?.customFolderName?.trim() || fallbackFolder,
     "weblink-media",
   );
+  const neutralizeDate = Boolean(cleanOptions?.removeSourceFootprint);
+  let filesDownloaded = 0;
+  let filesSkipped = 0;
+  let cleanedImages = 0;
+  let bytesDownloaded = 0;
+  const total = selectedAssets.length;
+
+  const writer = new ChunkedZipWriter({
+    baseZipName: folderName,
+    maxPartBytes: cleanOptions?.maxPartBytes,
+    neutralizeTimestamps: neutralizeDate,
+    emptyComment: neutralizeDate,
+    onPartReady: cleanOptions?.onPartReady,
+    onArchiveProgress: (pct, partNum) => {
+      onProgress({
+        product: 1,
+        productCount: 1,
+        asset: pct,
+        assetCount: 100,
+        label: `Packing ${folderName} (Part ${partNum})`,
+        phase: "archive",
+        filesDownloaded,
+        filesTotal: total,
+        filesSkipped,
+        bytesDownloaded,
+        archivePercent: pct,
+      });
+    },
+  });
   const effectivePrefix = cleanOptions?.imageNamePrefix?.trim()
     ? slugifySeo(cleanOptions.imageNamePrefix.trim(), 32)
     : filenameMode === "seo"
@@ -387,16 +420,10 @@ export async function createWeblinkArchive(
       }
     : undefined;
 
-  let filesDownloaded = 0;
-  let filesSkipped = 0;
-  let cleanedImages = 0;
-  let bytesDownloaded = 0;
   const failures: string[] = [];
   const usedNames = new Set<string>();
-  const neutralizeDate = Boolean(cleanOptions?.removeSourceFootprint);
 
   let cursor = 0;
-  const total = selectedAssets.length;
 
   onProgress({
     product: 1,
@@ -464,11 +491,7 @@ export async function createWeblinkArchive(
         }
         usedNames.add(targetRel);
 
-        zip.file(
-          `${folderName}/${targetRel}`,
-          finalBytes,
-          neutralizeDate ? { date: createCurrentZipDate() } : undefined,
-        );
+        await writer.addFile(`${folderName}/${targetRel}`, finalBytes);
         filesDownloaded += 1;
       } catch (cause) {
         if (signal?.aborted || (cause instanceof Error && cause.name === "AbortError")) {
@@ -501,19 +524,12 @@ export async function createWeblinkArchive(
 
   await Promise.all(workers);
 
-  if (neutralizeDate) {
-    const currentDate = createCurrentZipDate();
-    for (const entry of Object.values(zip.files)) {
-      entry.date = currentDate;
-    }
-  }
-
   onProgress({
     product: 1,
     productCount: 1,
     asset: 0,
     assetCount: 100,
-    label: `Packing ${folderName}.zip`,
+    label: `Finalizing ${folderName}.zip`,
     phase: "archive",
     filesDownloaded,
     filesTotal: total,
@@ -522,37 +538,20 @@ export async function createWeblinkArchive(
     archivePercent: 0,
   });
 
-  const blob = await zip.generateAsync(
-    {
-      type: "blob",
-      compression: "STORE",
-      ...(neutralizeDate ? { comment: "" } : {}),
-    },
-    (metadata) => {
-      onProgress({
-        product: 1,
-        productCount: 1,
-        asset: Math.round(metadata.percent),
-        assetCount: 100,
-        label: `Packing ${folderName}.zip`,
-        phase: "archive",
-        filesDownloaded,
-        filesTotal: total,
-        filesSkipped,
-        bytesDownloaded,
-        archivePercent: Math.round(metadata.percent),
-      });
-    },
-  );
+  const finalized = await writer.finalize();
 
   return {
-    blob,
+    blob: finalized.firstBlob,
+    parts: finalized.parts,
+    partCount: finalized.partCount,
     folderName,
     result: {
       files: filesDownloaded,
       skipped: filesSkipped,
       products: 1,
       cleanedImages,
+      parts: finalized.parts,
+      partCount: finalized.partCount,
       ...(failures.length > 0 ? { failures } : {}),
     },
   };

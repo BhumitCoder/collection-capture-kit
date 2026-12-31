@@ -1,3 +1,4 @@
+import { downloadArchivePart, type ChunkedZipPart } from "@/lib/chunked-zip";
 import { sanitizeDownloadFolderName } from "@/lib/shopify-storefront";
 
 export type LocalDirectoryHandle = {
@@ -95,4 +96,31 @@ export async function saveZipArchiveToDirectory(
   }
 
   return { filesWritten, targetFolderName: safeRoot };
+}
+
+export async function exportChunkedPart(
+  part: ChunkedZipPart,
+  folderName: string,
+  pickedDir: LocalDirectoryHandle | null,
+): Promise<{ filesWritten: number }> {
+  if (!pickedDir) {
+    await downloadArchivePart(part.blob, part.filename);
+    return { filesWritten: part.filesCount };
+  }
+  if (part.isRawSingleFile) {
+    const safeRoot = sanitizeDownloadFolderName(folderName, "studio-export");
+    const targetDir = await pickedDir.getDirectoryHandle(safeRoot, { create: true });
+    const fh = await targetDir.getFileHandle(sanitizeDownloadFolderName(part.filename, "file"), {
+      create: true,
+    });
+    const writable = await fh.createWritable();
+    try {
+      await writable.write(part.blob);
+    } finally {
+      await writable.close();
+    }
+    return { filesWritten: 1 };
+  }
+  const res = await saveZipArchiveToDirectory(pickedDir, folderName, part.blob);
+  return { filesWritten: res.filesWritten };
 }

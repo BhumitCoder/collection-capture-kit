@@ -177,4 +177,36 @@ describe("Tree-structure folder cleaner", () => {
     expect(archive.file("Renamed Target Folder/ER-1/ring.jpg")).toBeTruthy();
     expect(archive.file("old-folder/ER-1/ring.jpg")).toBeNull();
   });
+
+  it("splits cleanFolderTreeToZip into Part 1 / Part 2 ZIPs when exceeding maxPartBytes", async () => {
+    const jpeg1 = new Uint8Array([0xff, 0xd8, 0xff, 0xda, ...new Array(600).fill(1), 0xff, 0xd9]);
+    const jpeg2 = new Uint8Array([0xff, 0xd8, 0xff, 0xda, ...new Array(600).fill(2), 0xff, 0xd9]);
+    const items = buildTreeItemsFromRawFiles([
+      { blob: new Blob([jpeg1], { type: "image/jpeg" }), relativePath: "ER-1/one.jpg" },
+      { blob: new Blob([jpeg2], { type: "image/jpeg" }), relativePath: "ER-1/two.jpg" },
+    ]);
+
+    const emittedFilenames: string[] = [];
+    const result = await cleanFolderTreeToZip(
+      items,
+      {
+        stripMetadata: true,
+        startingPrefix: "",
+        outputFormat: "original",
+        maxDimension: 0,
+        frameMode: "original",
+        includeNonImages: false,
+        neutralizeTimestamps: true,
+        customRootFolder: "Huge Folder",
+        maxPartBytes: 800,
+        onPartReady: (part) => {
+          emittedFilenames.push(part.filename);
+        },
+      },
+      () => {},
+    );
+
+    expect(result.partCount).toBe(2);
+    expect(emittedFilenames).toEqual(["Huge Folder-part-01.zip", "Huge Folder-part-02.zip"]);
+  });
 });

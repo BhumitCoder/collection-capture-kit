@@ -27,10 +27,11 @@ import {
 import { FolderNameModal, type FolderNameConfirmPayload } from "@/components/folder-name-modal";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { ChunkedZipWriter } from "@/lib/chunked-zip";
 import { recordExportJob } from "@/lib/export-jobs";
 import {
+  exportChunkedPart,
   pickLocalParentDirectory,
-  saveZipArchiveToDirectory,
   type LocalDirectoryHandle,
 } from "@/lib/folder-download";
 import {
@@ -696,27 +697,44 @@ export function ImageInspector({
     const total = completedEntries.length;
     setBatchZipProgress({ done: 0, pending: total, total, percent: 0 });
     try {
-      const { default: JSZip } = await import("jszip");
-      const zip = new JSZip();
-      const usedNames = new Set<string>();
+      const partNames: string[] = [];
+      let totalDirFiles = 0;
       let done = 0;
       let failed = 0;
+
+      const writer = new ChunkedZipWriter({
+        baseZipName: safeFolder,
+        neutralizeTimestamps: true,
+        emptyComment: true,
+        onPartReady: async (part) => {
+          partNames.push(part.filename);
+          const written = await exportChunkedPart(part, safeFolder, pickedDir);
+          totalDirFiles += written.filesWritten;
+        },
+        onArchiveProgress: (pct) => {
+          if (mountedRef.current) {
+            setBatchZipProgress({
+              done,
+              pending: Math.max(0, total - done - failed),
+              total,
+              percent: 90 + Math.round(pct * 0.1),
+            });
+          }
+        },
+      });
+      const usedNames = new Set<string>();
 
       for (const entry of completedEntries) {
         try {
           const isVideoEntry =
             VIDEO_EXTENSION_PATTERN.test(entry.filename) ||
             entry.file.type.toLowerCase().startsWith("video/");
-          let outBytes: ArrayBuffer;
+          let outBytes: Uint8Array;
           let outName: string;
 
           if (isVideoEntry) {
             const rawBuf = await entry.file.arrayBuffer();
-            const scrubbed = stripVideoContainerMetadata(new Uint8Array(rawBuf), entry.file.type);
-            outBytes = scrubbed.buffer.slice(
-              scrubbed.byteOffset,
-              scrubbed.byteOffset + scrubbed.byteLength,
-            ) as ArrayBuffer;
+            outBytes = stripVideoContainerMetadata(new Uint8Array(rawBuf), entry.file.type);
             outName = metadataFreeFilename(
               entry.filename,
               entry.file.type || "video/mp4",
@@ -731,7 +749,7 @@ export function ImageInspector({
               cleanCopy.type || entry.file.type,
               startingPrefix,
             );
-            outBytes = await cleanCopy.arrayBuffer();
+            outBytes = new Uint8Array(await cleanCopy.arrayBuffer());
           }
 
           if (usedNames.has(outName)) {
@@ -743,7 +761,7 @@ export function ImageInspector({
             outName = `${base}-${String(n).padStart(2, "0")}${ext}`;
           }
           usedNames.add(outName);
-          zip.file(`${safeFolder}/${outName}`, outBytes, { date: createCurrentZipDate() });
+          await writer.addFile(`${safeFolder}/${outName}`, outBytes);
           done += 1;
         } catch {
           failed += 1;
@@ -755,33 +773,26 @@ export function ImageInspector({
         }
       }
 
-      const zipBlob = await zip.generateAsync({ type: "blob", compression: "STORE" }, (meta) => {
-        if (mountedRef.current) {
-          setBatchZipProgress({
-            done,
-            pending: 0,
-            total,
-            percent: 90 + Math.round(meta.percent * 0.1),
-          });
-        }
-      });
-      const zipName = `${safeFolder}.zip`;
-      let targetNote = zipName;
-      if (pickedDir) {
-        const saved = await saveZipArchiveToDirectory(pickedDir, safeFolder, zipBlob);
-        targetNote = `${pickedDir.name}/${saved.targetFolderName}/ (${saved.filesWritten} files)`;
-        setFetchStatus(`Saved ${saved.filesWritten} clean files into ${targetNote}`);
-      } else {
-        downloadArchive(zipBlob, zipName);
+      const finalized = await writer.finalize();
+      const targetNote = pickedDir
+        ? `${pickedDir.name}/${safeFolder}/ (${totalDirFiles} files)`
+        : partNames.length > 1
+          ? `${partNames.length} ZIP parts (${partNames[0]} … ${partNames[partNames.length - 1]})`
+          : partNames[0] || `${safeFolder}.zip`;
+      if (pickedDir || partNames.length > 1) {
+        setFetchStatus(`Exported ${done} clean files into ${targetNote}`);
       }
       recordExportJob({
-        action: "Batch Clean Media ZIP",
+        action:
+          finalized.partCount > 1
+            ? `Batch Clean Media (${finalized.partCount} parts)`
+            : "Batch Clean Media ZIP",
         target: targetNote,
         status: failed > 0 ? "partial" : "succeeded",
         done,
         failed,
         total,
-        bytesLabel: formatBytes(zipBlob.size),
+        bytesLabel: formatBytes(finalized.totalBytes),
       });
     } finally {
       if (mountedRef.current) setBatchZipProgress(null);

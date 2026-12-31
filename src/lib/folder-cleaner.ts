@@ -1,10 +1,11 @@
+import { ChunkedZipWriter, type ChunkedZipPart } from "@/lib/chunked-zip";
 import {
   sanitizeImageBytes,
   type ImageFrameMode,
   type ImageOutputFormat,
   type ImageTransformOptions,
 } from "@/lib/image-forensics";
-import { createCurrentZipDate, sanitizeDownloadFolderName } from "@/lib/shopify-storefront";
+import { sanitizeDownloadFolderName } from "@/lib/shopify-storefront";
 import { stripVideoContainerMetadata } from "@/lib/video-forensics";
 
 export type TreeFileStatus = "pending" | "cleaned" | "copied" | "skipped";
@@ -33,6 +34,8 @@ export type FolderCleanOptions = {
   includeNonImages: boolean;
   neutralizeTimestamps: boolean;
   customRootFolder?: string | undefined;
+  maxPartBytes?: number | undefined;
+  onPartReady?: ((part: ChunkedZipPart) => void | Promise<void>) | undefined;
 };
 
 export type FolderCleanProgress = {
@@ -49,6 +52,8 @@ export type FolderCleanProgress = {
 
 export type FolderCleanResult = {
   blob: Blob;
+  parts: ChunkedZipPart[];
+  partCount: number;
   totalFiles: number;
   cleanedImages: number;
   copiedOther: number;
@@ -349,10 +354,6 @@ export async function cleanFolderTreeToZip(
     throw new Error("No eligible files found in the selected folder tree.");
   }
 
-  const { default: JSZip } = await import("jszip");
-  const zip = new JSZip();
-  const exportDate = createCurrentZipDate();
-
   const firstSegments = new Set(
     activeItems
       .map((entry) => (entry.relativePath.includes("/") ? entry.relativePath.split("/")[0] : ""))
@@ -364,6 +365,13 @@ export async function cleanFolderTreeToZip(
   const customRootFolder = options.customRootFolder?.trim()
     ? sanitizeDownloadFolderName(options.customRootFolder, "folder-tree")
     : undefined;
+  const firstRoot = activeItems[0]?.relativePath.split("/")[0] || "folder-tree";
+  const resolvedRootName = customRootFolder || sanitizePrefixSlug(firstRoot) || "folder-tree";
+  const baseZipName = customRootFolder
+    ? customRootFolder
+    : options.startingPrefix.trim()
+      ? `${sanitizePrefixSlug(options.startingPrefix)}-tree-clean`
+      : `${resolvedRootName}-clean`;
 
   const total = activeItems.length;
   let done = 0;
@@ -373,6 +381,30 @@ export async function cleanFolderTreeToZip(
   let bytesBefore = 0;
   let bytesAfter = 0;
   const folders = new Set<string>();
+
+  const writer = new ChunkedZipWriter({
+    baseZipName,
+    maxPartBytes: options.maxPartBytes,
+    neutralizeTimestamps: options.neutralizeTimestamps,
+    emptyComment: options.neutralizeTimestamps,
+    onPartReady: options.onPartReady,
+    onArchiveProgress: (pct, partNum) => {
+      onProgress({
+        done,
+        pending: Math.max(0, total - done - skipped),
+        skipped,
+        total,
+        percent:
+          done + skipped < total
+            ? Math.min(90, Math.round(((done + skipped) / total) * 90))
+            : 90 + Math.round(pct * 0.1),
+        bytesBefore,
+        bytesAfter,
+        currentPath: `Packing Part ${partNum} ZIP (${pct}%)…`,
+        phase: "archive",
+      });
+    },
+  });
 
   const transform: ImageTransformOptions | undefined =
     options.outputFormat !== "original" ||
@@ -408,11 +440,7 @@ export async function cleanFolderTreeToZip(
           customRootFolder,
           sharedOriginalRoot,
         );
-        zip.file(
-          outputPath,
-          cleanVideoBytes,
-          options.neutralizeTimestamps ? { date: exportDate } : undefined,
-        );
+        await writer.addFile(outputPath, cleanVideoBytes);
         done += 1;
         cleanedImages += 1;
         bytesAfter += cleanVideoBytes.byteLength;
@@ -449,11 +477,7 @@ export async function cleanFolderTreeToZip(
           customRootFolder,
           sharedOriginalRoot,
         );
-        zip.file(
-          outputPath,
-          sanitized.bytes,
-          options.neutralizeTimestamps ? { date: exportDate } : undefined,
-        );
+        await writer.addFile(outputPath, sanitized.bytes);
         done += 1;
         cleanedImages += 1;
         bytesAfter += sanitized.bytes.byteLength;
@@ -492,11 +516,7 @@ export async function cleanFolderTreeToZip(
           customRootFolder,
           sharedOriginalRoot,
         );
-        zip.file(
-          outputPath,
-          bytes,
-          options.neutralizeTimestamps ? { date: exportDate } : undefined,
-        );
+        await writer.addFile(outputPath, bytes);
         done += 1;
         copiedOther += 1;
         bytesAfter += bytes.byteLength;
@@ -555,40 +575,16 @@ export async function cleanFolderTreeToZip(
     percent: 92,
     bytesBefore,
     bytesAfter,
-    currentPath: "Packing clean ZIP archive…",
+    currentPath: "Finalizing clean ZIP archive…",
     phase: "archive",
   });
 
-  if (options.neutralizeTimestamps) {
-    for (const entry of Object.values(zip.files)) {
-      entry.date = exportDate;
-    }
-  }
+  const finalized = await writer.finalize();
 
-  const blob = await zip.generateAsync(
-    {
-      type: "blob",
-      compression: "STORE",
-      ...(options.neutralizeTimestamps ? { comment: "" } : {}),
-    },
-    (metadata) => {
-      onProgress({
-        done,
-        pending: 0,
-        skipped,
-        total,
-        percent: 90 + Math.round(metadata.percent * 0.1),
-        bytesBefore,
-        bytesAfter,
-        currentPath: "Packing clean ZIP archive…",
-        phase: "archive",
-      });
-    },
-  );
-
-  const firstRoot = activeItems[0]?.relativePath.split("/")[0] || "folder-tree";
   return {
-    blob,
+    blob: finalized.firstBlob,
+    parts: finalized.parts,
+    partCount: finalized.partCount,
     totalFiles: total,
     cleanedImages,
     copiedOther,
@@ -596,6 +592,6 @@ export async function cleanFolderTreeToZip(
     bytesBefore,
     bytesAfter,
     foldersCount: Math.max(1, folders.size),
-    rootFolderName: customRootFolder || sanitizePrefixSlug(firstRoot) || "folder-tree",
+    rootFolderName: resolvedRootName,
   };
 }
